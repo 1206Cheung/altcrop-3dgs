@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "altcrop-3dgs"
+version = "0.1.0"
+description = "Multi-view 3D/2D Gaussian Splatting Hybrid Reconstruction and Centimeter-Level Phenotyping for Alternative Crops"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "Pillow>=9.5",
+    "tqdm>=4.65",
+    "plyfile>=1.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["altcrop_3dgs*"]

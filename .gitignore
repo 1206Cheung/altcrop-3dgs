@@ -1,0 +1,26 @@
+# Ignore root-level datasets, training outputs, and large binary artifacts
+/data/
+/outputs/
+*.ckpt
+*.pth
+*.pt
+*.ply
+*.las
+*.tar
+*.tar.gz
+*.zip
+*.mp4
+*.mov
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
