@@ -23,7 +23,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lambda-depth-smooth", type=float, default=0.02)
     p.add_argument("--lambda-opacity-entropy", type=float, default=0.002)
     p.add_argument("--lambda-scale-aniso", type=float, default=0.005)
-    p.add_argument("--prune-step", type=int, default=10000)
+    p.add_argument("--prune-step", type=int, default=10500)
     p.add_argument("--prune-ratio", type=float, default=0.15)
     p.add_argument("--stop-densify-step", type=int, default=10000)
     return p.parse_args()

@@ -46,12 +46,15 @@ def evaluate_geometry_against_gt(
     """
     pred = pred_xyz.astype(np.float64)
     gt = gt_xyz.astype(np.float64)
+    num_pred_total = len(pred)
+    in_box_count = num_pred_total
 
     if crop_to_gt_bbox_margin is not None and len(gt) > 0:
         bmin = gt.min(axis=0) - crop_to_gt_bbox_margin
         bmax = gt.max(axis=0) + crop_to_gt_bbox_margin
         in_box = np.all((pred >= bmin) & (pred <= bmax), axis=1)
-        if in_box.sum() > 0:
+        in_box_count = int(in_box.sum())
+        if in_box_count > 0:
             pred = pred[in_box]
 
     rng = np.random.default_rng(42)
@@ -72,6 +75,9 @@ def evaluate_geometry_against_gt(
     d_g2p_cm = d_g2p * unit_to_cm
 
     metrics: Dict[str, float] = {
+        "num_pred_total": float(num_pred_total),
+        "in_box_count": float(in_box_count),
+        "in_box_ratio": float(in_box_count / max(num_pred_total, 1)),
         "num_pred_eval": float(len(pred)),
         "num_gt_eval": float(len(gt)),
         "acc_pred_to_gt_cm": float(d_p2g_cm.mean()),
@@ -188,14 +194,18 @@ def evaluate_uav3dcrop_plots(
     if not gt_rows:
         return {"scene": scene_name, "num_plots": 0, "note": "No canopy_height measurements matched this scene."}
 
-    # Try locating matching bare-ground point cloud for z_ground reference
+    # Try locating matching bare-ground point cloud for z_ground reference (prefer revised/)
     group_name = gt_rows[0]["group"]  # e.g. 2025/Corn
     bare_xyz = None
     if bare_dir.exists():
         crop_key = group_name.split("/")[-1].lower()
-        for p in bare_dir.rglob("*.ply"):
-            if crop_key in p.name.lower():
-                bare_xyz, _ = load_ply_xyz_rgb(p)
+        search_roots = [bare_dir / "revised", bare_dir] if (bare_dir / "revised").exists() else [bare_dir]
+        for s_root in search_roots:
+            for p in s_root.rglob("*.ply"):
+                if crop_key in p.name.lower():
+                    bare_xyz, _ = load_ply_xyz_rgb(p)
+                    break
+            if bare_xyz is not None:
                 break
 
     pred_xy = pred_xyz_meters[:, :2]

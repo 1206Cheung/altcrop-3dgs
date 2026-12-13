@@ -395,10 +395,11 @@ class MultiViewCropDataset:
         for d in dirs:
             if d is None or not d.exists():
                 continue
-            for ext in [".png", ".npy", ".exr", ".tif", ".tiff", ".jpg", ".JPG"]:
-                cand = d / (stem + ext)
-                if cand.exists():
-                    return str(cand)
+            for suffix in ("", "_depth", "_mask"):
+                for ext in [".png", ".npy", ".exr", ".tif", ".tiff", ".jpg", ".JPG"]:
+                    cand = d / (stem + suffix + ext)
+                    if cand.exists():
+                        return str(cand)
         return None
 
     def _load_nerfstudio(self, transforms_json: Path, sparse_dir: Optional[Path]):
@@ -485,6 +486,10 @@ class MultiViewCropDataset:
         elif sparse_dir is not None:
             try:
                 raw_xyz, raw_rgb = load_colmap_points3d(sparse_dir)
+                applied_transform = meta.get("applied_transform", None)
+                if applied_transform is not None and len(raw_xyz) > 0:
+                    t_mat = np.asarray(applied_transform, dtype=np.float64)
+                    raw_xyz = (raw_xyz.astype(np.float64) @ t_mat[:3, :3].T + t_mat[:3, 3]).astype(np.float32)
             except FileNotFoundError:
                 pass
         return raw_frames, raw_xyz, raw_rgb

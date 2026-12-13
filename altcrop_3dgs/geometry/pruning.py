@@ -37,10 +37,11 @@ def prune_low_importance_gaussians(
     prune_ratio: float = 0.15,
     min_vis_views: int = 2,
     vis_count: torch.Tensor | None = None,
+    strategy_state: Dict | None = None,
 ) -> Tuple[int, int]:
     """One-shot prune bottom `prune_ratio` optical-importance Gaussians & under-observed floaters.
 
-    Updates both `params` dict and Adam optimizer states in-place so training can resume cleanly.
+    Updates `params`, Adam optimizer states, and optional `strategy_state` tensors in-place.
     Returns (num_removed, num_remaining).
     """
     n = importance.shape[0]
@@ -79,5 +80,10 @@ def prune_low_importance_gaussians(
             del opt.state[param]
             opt.param_groups[0]["params"] = [new_p]
             opt.state[new_p] = new_state
+
+    if strategy_state is not None:
+        for k, v in list(strategy_state.items()):
+            if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == n:
+                strategy_state[k] = v[keep_mask].clone()
 
     return n_removed, n_keep

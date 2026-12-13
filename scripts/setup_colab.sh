@@ -22,6 +22,17 @@ echo "============================================================"
 export TORCH_CUDA_ARCH_LIST="$GPU_CAP"
 export MAX_JOBS="${MAX_JOBS:-4}"
 
+PY_TAG="$(python -c 'import sys; print(f"py{sys.version_info.major}{sys.version_info.minor}")')"
+TORCH_TAG="$(python -c 'import torch; print(torch.__version__.replace("+","_"))')"
+ARCH_TAG="sm_${GPU_CAP//./}_${PY_TAG}_${TORCH_TAG}"
+
+if [ -n "$WHEEL_CACHE_BASE" ]; then
+    EXT_CACHE_DIR="$(dirname "$WHEEL_CACHE_BASE")/torch_extensions/${ARCH_TAG}"
+    mkdir -p "$EXT_CACHE_DIR"
+    export TORCH_EXTENSIONS_DIR="$EXT_CACHE_DIR"
+    echo "Torch extensions JIT cache: $TORCH_EXTENSIONS_DIR"
+fi
+
 echo "[1/3] Installing Python dependencies (gsplat, plyfile, lpips, opencv, scipy)..."
 python -m pip install -q --upgrade pip
 python -m pip install -q plyfile scipy Pillow tqdm opencv-python-headless lpips
@@ -31,9 +42,7 @@ if python -c "import gsplat; print('gsplat already installed:', gsplat.__version
 else
     WHEEL_DIR=""
     if [ -n "$WHEEL_CACHE_BASE" ]; then
-        PY_TAG="$(python -c 'import sys; print(f"py{sys.version_info.major}{sys.version_info.minor}")')"
-        TORCH_TAG="$(python -c 'import torch; print(torch.__version__.replace("+","_"))')"
-        WHEEL_DIR="$WHEEL_CACHE_BASE/sm_${GPU_CAP//./}_${PY_TAG}_${TORCH_TAG}"
+        WHEEL_DIR="$WHEEL_CACHE_BASE/${ARCH_TAG}"
         mkdir -p "$WHEEL_DIR"
     fi
 

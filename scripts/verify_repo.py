@@ -56,9 +56,19 @@ def test_losses_and_pruning():
     for o in opts.values():
         o.step()
     imp = compute_optical_importance(params["opacities"], params["scales"], torch.rand(2000), torch.full((2000,), 5.0))
-    rem, keep = prune_low_importance_gaussians(params, opts, imp, prune_ratio=0.15, min_vis_views=2, vis_count=torch.full((2000,), 5.0))
+    dummy_state = {"grad2d": torch.zeros(2000), "count": torch.zeros(2000), "scene_scale": 1.0}
+    rem, keep = prune_low_importance_gaussians(
+        params,
+        opts,
+        imp,
+        prune_ratio=0.15,
+        min_vis_views=2,
+        vis_count=torch.full((2000,), 5.0),
+        strategy_state=dummy_state,
+    )
     assert rem > 0 and keep == 2000 - rem
     assert params["means"].shape[0] == keep
+    assert dummy_state["grad2d"].shape[0] == keep and dummy_state["count"].shape[0] == keep
     print(f"[PASS] losses & pruning (removed={rem}, keep={keep})")
 
 
@@ -111,6 +121,28 @@ def test_dataset_and_phenotyping():
         save_ply_xyz_rgb(gm_dir / "bare_ground_points" / "corn_bare.ply", bare_xyz, np.full_like(bare_xyz, 0.5))
         uav_res = evaluate_uav3dcrop_plots(pred_xyz, "2025/Day019_Corn", gm_dir)
         assert uav_res["num_plots"] == 1 and uav_res["mae_cm"] < 5.0
+        # Test applied_transform on COLMAP points3D.txt & _depth.tif discovery
+        at_root = root / "at_scene"
+        (at_root / "images").mkdir(parents=True)
+        (at_root / "depth").mkdir(parents=True)
+        (at_root / "sparse" / "0").mkdir(parents=True)
+        Image.fromarray((np.random.rand(64, 64, 3) * 255).astype(np.uint8)).save(at_root / "images" / "1000.jpg")
+        Image.fromarray(np.full((64, 64), 2000, dtype=np.uint16)).save(at_root / "depth" / "1000_depth.tif")
+        (at_root / "sparse" / "0" / "cameras.txt").write_text("1 PINHOLE 64 64 60 60 32 32\n", encoding="utf-8")
+        (at_root / "sparse" / "0" / "points3D.txt").write_text(
+            "\n".join(f"{i+1} 1.0 2.0 3.0 128 128 128 0.1" for i in range(70)) + "\n",
+            encoding="utf-8",
+        )
+        at_meta = {
+            "w": 64, "h": 64, "fl_x": 60.0, "fl_y": 60.0, "cx": 32.0, "cy": 32.0,
+            "applied_transform": [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0]],
+            "frames": [{"file_path": "images/1000.jpg", "transform_matrix": np.eye(4).tolist()}],
+        }
+        (at_root / "transforms.json").write_text(json.dumps(at_meta), encoding="utf-8")
+        ds_at = MultiViewCropDataset(at_root, downscale=1, eval_every=0, normalize_scene=False)
+        assert ds_at.frames[0].depth_path is not None and ds_at.frames[0].depth_path.endswith("1000_depth.tif")
+        assert np.allclose(ds_at.init_xyz[0], [2.0, 1.0, -3.0], atol=1e-5)
+
         print(f"[PASS] dataset & phenotyping (height={traits['plant_height_cm']:.1f}cm, uav_mae={uav_res['mae_cm']:.2f}cm)")
 
 
@@ -119,21 +151,83 @@ def test_optional_cuda_gsplat():
         print("[SKIP] CUDA GPU not detected (CPU verification only).")
         return
     import gsplat
+    import torch.nn.functional as F
 
     device = torch.device("cuda")
-    means = torch.randn(256, 3, device=device)
-    quats = torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).repeat(256, 1)
-    scales = torch.full((256, 3), 0.05, device=device)
-    opacities = torch.full((256,), 0.8, device=device)
-    colors = torch.rand(256, 3, device=device)
-    w2c = torch.eye(4, device=device).unsqueeze(0)
-    w2c[0, 2, 3] = 4.0
-    K = torch.tensor([[[100.0, 0.0, 64.0], [0.0, 100.0, 64.0], [0.0, 0.0, 1.0]]], device=device)
-    renders, alphas, _ = gsplat.rasterization(
-        means, quats, scales, opacities, colors, w2c, K, 128, 128, render_mode="RGB+ED", packed=False
-    )
-    assert renders.shape == (1, 128, 128, 4)
-    print(f"[PASS] CUDA gsplat RGB+ED smoke test on {torch.cuda.get_device_name(0)}")
+
+    def _smoke_one(mode: str):
+        n = 256
+        params = {
+            "means": torch.nn.Parameter(torch.randn(n, 3, device=device) * 0.2),
+            "scales": torch.nn.Parameter(torch.full((n, 3), -3.0, device=device)),
+            "quats": torch.nn.Parameter(torch.tensor([[1.0, 0.0, 0.0, 0.0]], device=device).repeat(n, 1)),
+            "opacities": torch.nn.Parameter(torch.zeros(n, device=device)),
+            "sh0": torch.nn.Parameter(torch.zeros(n, 1, 3, device=device)),
+        }
+        opts = {k: torch.optim.Adam([v], lr=1e-3) for k, v in params.items()}
+        w2c = torch.eye(4, device=device).unsqueeze(0)
+        w2c[0, 2, 3] = 4.0
+        K = torch.tensor([[[100.0, 0.0, 64.0], [0.0, 100.0, 64.0], [0.0, 0.0, 1.0]]], device=device)
+
+        is_2dgs = (mode == "2dgs")
+        strategy = gsplat.DefaultStrategy(
+            absgrad=True,
+            grow_grad2d=0.0008,
+            key_for_gradient="gradient_2dgs" if is_2dgs else "means2d",
+        )
+        strategy.check_sanity(params, opts)
+        state = strategy.initialize_state(scene_scale=1.0)
+
+        if is_2dgs:
+            out = gsplat.rasterization_2dgs(
+                means=params["means"],
+                quats=F.normalize(params["quats"], dim=-1),
+                scales=torch.exp(params["scales"]),
+                opacities=torch.sigmoid(params["opacities"]),
+                colors=params["sh0"],
+                viewmats=w2c,
+                Ks=K,
+                width=128,
+                height=128,
+                sh_degree=0,
+                render_mode="RGB+ED",
+                packed=False,
+                absgrad=True,
+                distloss=True,
+            )
+            renders, alphas, r_norm, s_norm, r_distort, _, meta = out
+            assert renders.shape == (1, 128, 128, 4) and r_distort is not None
+            loss = renders[0, ..., :3].mean() + r_distort.mean() + (1.0 - (r_norm[0] * s_norm[0]).sum(dim=-1)).mean()
+        else:
+            renders, alphas, meta = gsplat.rasterization(
+                means=params["means"],
+                quats=F.normalize(params["quats"], dim=-1),
+                scales=torch.exp(params["scales"]),
+                opacities=torch.sigmoid(params["opacities"]),
+                colors=params["sh0"],
+                viewmats=w2c,
+                Ks=K,
+                width=128,
+                height=128,
+                sh_degree=0,
+                render_mode="RGB+ED",
+                packed=False,
+                absgrad=True,
+            )
+            assert renders.shape == (1, 128, 128, 4)
+            loss = renders[0, ..., :3].mean() + renders[0, ..., 3].mean() * 0.01
+
+        strategy.step_pre_backward(params, opts, state, step=1, info=meta)
+        loss.backward()
+        for o in opts.values():
+            o.step()
+            o.zero_grad(set_to_none=True)
+        strategy.step_post_backward(params, opts, state, step=1, info=meta, packed=False)
+
+    _smoke_one("3dgs")
+    if hasattr(gsplat, "rasterization_2dgs"):
+        _smoke_one("2dgs")
+    print(f"[PASS] CUDA gsplat 3DGS+2DGS absgrad/backward smoke test on {torch.cuda.get_device_name(0)}")
 
 
 if __name__ == "__main__":

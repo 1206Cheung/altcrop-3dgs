@@ -52,7 +52,7 @@ class TrainConfig:
     lambda_2dgs_normal: float = 0.05
     lambda_2dgs_distort: float = 0.01
     # Optical-importance pruning (controls floaters & guarantees <200ms render latency)
-    prune_step: int = 10_000
+    prune_step: int = 10_500
     prune_ratio: float = 0.15
     min_vis_views: int = 2
     stop_densify_step: int = 10_000
@@ -128,6 +128,8 @@ def _rasterize_frame(
     height: int,
     sh_degree: int,
     mode: str = "3dgs",
+    absgrad: bool = False,
+    distloss: bool = False,
 ):
     """Render RGB, expected depth, alpha, and optional 2DGS normals/distortion using gsplat."""
     import gsplat
@@ -155,13 +157,15 @@ def _rasterize_frame(
             sh_degree=sh_degree,
             render_mode="RGB+ED",
             packed=False,
+            absgrad=absgrad,
+            distloss=distloss,
         )
         # gsplat 1.4/1.5 returns (render_colors, render_alphas, render_normals, normals_from_depth, render_distort, render_median, meta)
         render_colors = out[0][0]
         render_alphas = out[1][0, ..., 0]
-        render_normals = out[2][0] if len(out) > 2 else None
-        surf_normals = out[3][0] if len(out) > 3 else None
-        render_distort = out[4][0] if len(out) > 4 else None
+        render_normals = out[2][0] if (len(out) > 2 and out[2] is not None) else None
+        surf_normals = out[3][0] if (len(out) > 3 and out[3] is not None) else None
+        render_distort = out[4][0] if (len(out) > 4 and out[4] is not None) else None
         meta = out[-1]
         rgb = render_colors[..., :3].clamp(0.0, 1.0)
         depth = render_colors[..., 3]
@@ -181,6 +185,7 @@ def _rasterize_frame(
         sh_degree=sh_degree,
         render_mode="RGB+ED",
         packed=False,
+        absgrad=absgrad,
     )
     rgb = render_colors[0, ..., :3].clamp(0.0, 1.0)
     depth = render_colors[0, ..., 3]
@@ -223,18 +228,24 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
     lr_init = optimizers["means"].param_groups[0]["lr"]
     lr_final = lr_init * 0.01
 
+    use_2dgs = (cfg.mode == "2dgs" and hasattr(gsplat, "rasterization_2dgs"))
+    use_absgrad = (cfg.method == "cropgs")
     strategy = gsplat.DefaultStrategy(
         refine_start_iter=500,
         refine_stop_iter=cfg.stop_densify_step,
         refine_every=100,
         reset_every=3000,
-        absgrad=(cfg.method == "cropgs"),
+        absgrad=use_absgrad,
+        grow_grad2d=0.0008 if use_absgrad else 0.0002,
+        key_for_gradient="gradient_2dgs" if use_2dgs else "means2d",
     )
+    strategy.check_sanity(params, optimizers)
     strategy_state = strategy.initialize_state(scene_scale=dataset.scene_extent)
 
     # Track multi-view visibility statistics for optical-importance pruning
     accum_vis_weight = torch.zeros(len(params["means"]), dtype=torch.float32, device=device)
     vis_count = torch.zeros(len(params["means"]), dtype=torch.float32, device=device)
+    vis_start = cfg.stop_densify_step if cfg.prune_step > cfg.stop_densify_step else max(cfg.prune_step - 500, 1)
 
     torch.cuda.reset_peak_memory_stats(device)
     t_start = time.time()
@@ -255,10 +266,21 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
         K_t = torch.from_numpy(fr.K).to(device)
         w2c_t = torch.from_numpy(fr.w2c).to(device)
 
+        densifying = step < cfg.stop_densify_step
+        use_distloss = use_2dgs and cfg.method == "cropgs" and cfg.lambda_2dgs_distort > 0
         rgb, depth, alpha, meta, r_norm, s_norm, r_distort = _rasterize_frame(
-            params, K_t, w2c_t, fr.width, fr.height, sh_degree=active_sh, mode=cfg.mode
+            params,
+            K_t,
+            w2c_t,
+            fr.width,
+            fr.height,
+            sh_degree=active_sh,
+            mode=cfg.mode,
+            absgrad=(use_absgrad and densifying),
+            distloss=use_distloss,
         )
-        strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=meta)
+        if densifying:
+            strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=meta)
 
         # Photometric loss (foreground masked if masks exist)
         if mask_np is not None:
@@ -297,7 +319,8 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                 if valid.any():
                     loss = loss + ramp * cfg.lambda_depth_sup * F.l1_loss(depth[valid], gt_d[valid])
             if cfg.mode == "2dgs" and r_norm is not None and s_norm is not None:
-                n_align = (1.0 - (r_norm * s_norm).sum(dim=-1)).mean()
+                a_w = alpha.detach()
+                n_align = ((1.0 - (r_norm * s_norm).sum(dim=-1)) * a_w).sum() / (a_w.sum() + 1e-6)
                 loss = loss + ramp * cfg.lambda_2dgs_normal * n_align
             if cfg.mode == "2dgs" and r_distort is not None:
                 loss = loss + ramp * cfg.lambda_2dgs_distort * r_distort.mean()
@@ -308,8 +331,8 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             opt.step()
             opt.zero_grad(set_to_none=True)
 
-        # Accumulate multi-view visibility after densification stops (for optical-importance pruning)
-        if cfg.method == "cropgs" and step >= max(cfg.stop_densify_step - 1500, 1) and step <= cfg.prune_step:
+        # Accumulate multi-view visibility for optical-importance pruning
+        if cfg.method == "cropgs" and vis_start <= step <= cfg.prune_step:
             n_cur = len(params["means"])
             if len(accum_vis_weight) != n_cur:
                 accum_vis_weight = torch.zeros(n_cur, dtype=torch.float32, device=device)
@@ -321,16 +344,23 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                 accum_vis_weight[visible] += r_max[visible].float().clamp_max(64.0) / 64.0
                 vis_count[visible] += 1.0
 
-        strategy.step_post_backward(
-            params=params, optimizers=optimizers, state=strategy_state, step=step, info=meta, packed=False
-        )
+        if densifying:
+            strategy.step_post_backward(
+                params=params, optimizers=optimizers, state=strategy_state, step=step, info=meta, packed=False
+            )
 
         # One-shot optical-importance pruning right after densification finishes
         if cfg.method == "cropgs" and step == cfg.prune_step and cfg.prune_ratio > 0:
             if len(accum_vis_weight) == len(params["means"]):
                 imp = compute_optical_importance(params["opacities"], params["scales"], accum_vis_weight, vis_count)
                 n_rem, n_keep = prune_low_importance_gaussians(
-                    params, optimizers, imp, prune_ratio=cfg.prune_ratio, min_vis_views=cfg.min_vis_views, vis_count=vis_count
+                    params,
+                    optimizers,
+                    imp,
+                    prune_ratio=cfg.prune_ratio,
+                    min_vis_views=cfg.min_vis_views,
+                    vis_count=vis_count,
+                    strategy_state=strategy_state,
                 )
                 print(f"[Step {step}] Optical-importance pruning: removed {n_rem}, remaining {n_keep}", flush=True)
 
@@ -369,7 +399,15 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             torch.cuda.synchronize(device)
             t0 = time.perf_counter()
             rgb, depth, alpha, _, _, _, _ = _rasterize_frame(
-                params, K_t, w2c_t, fr.width, fr.height, sh_degree=cfg.sh_degree, mode=cfg.mode
+                params,
+                K_t,
+                w2c_t,
+                fr.width,
+                fr.height,
+                sh_degree=cfg.sh_degree,
+                mode=cfg.mode,
+                absgrad=False,
+                distloss=False,
             )
             torch.cuda.synchronize(device)
             dt_ms = (time.perf_counter() - t0) * 1000.0
