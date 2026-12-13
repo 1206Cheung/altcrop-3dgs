@@ -170,9 +170,10 @@ def test_optional_cuda_gsplat():
         K = torch.tensor([[[100.0, 0.0, 64.0], [0.0, 100.0, 64.0], [0.0, 0.0, 1.0]]], device=device)
 
         is_2dgs = (mode == "2dgs")
+        use_absgrad = not is_2dgs
         strategy = gsplat.DefaultStrategy(
-            absgrad=True,
-            grow_grad2d=0.0008,
+            absgrad=use_absgrad,
+            grow_grad2d=0.0008 if use_absgrad else 0.0002,
             key_for_gradient="gradient_2dgs" if is_2dgs else "means2d",
         )
         strategy.check_sanity(params, opts)
@@ -192,12 +193,14 @@ def test_optional_cuda_gsplat():
                 sh_degree=0,
                 render_mode="RGB+ED",
                 packed=False,
-                absgrad=True,
+                absgrad=False,
                 distloss=True,
             )
             renders, alphas, r_norm, s_norm, r_distort, _, meta = out
             assert renders.shape == (1, 128, 128, 4) and r_distort is not None
-            loss = renders[0, ..., :3].mean() + r_distort.mean() + (1.0 - (r_norm[0] * s_norm[0]).sum(dim=-1)).mean()
+            rn = r_norm[0] if r_norm.ndim == 4 else r_norm
+            sn = s_norm[0] if s_norm.ndim == 4 else s_norm
+            loss = renders[0, ..., :3].mean() + r_distort.mean() + (1.0 - (rn * sn).sum(dim=-1)).mean()
         else:
             renders, alphas, meta = gsplat.rasterization(
                 means=params["means"],

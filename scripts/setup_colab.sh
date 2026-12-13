@@ -26,11 +26,18 @@ PY_TAG="$(python -c 'import sys; print(f"py{sys.version_info.major}{sys.version_
 TORCH_TAG="$(python -c 'import torch; print(torch.__version__.replace("+","_"))')"
 ARCH_TAG="sm_${GPU_CAP//./}_${PY_TAG}_${TORCH_TAG}"
 
+export TORCH_EXTENSIONS_DIR="/content/torch_extensions"
+mkdir -p "$TORCH_EXTENSIONS_DIR"
+
+EXT_TAR=""
 if [ -n "$WHEEL_CACHE_BASE" ]; then
     EXT_CACHE_DIR="$(dirname "$WHEEL_CACHE_BASE")/torch_extensions/${ARCH_TAG}"
     mkdir -p "$EXT_CACHE_DIR"
-    export TORCH_EXTENSIONS_DIR="$EXT_CACHE_DIR"
-    echo "Torch extensions JIT cache: $TORCH_EXTENSIONS_DIR"
+    EXT_TAR="$EXT_CACHE_DIR/gsplat_ext.tar"
+    if [ -f "$EXT_TAR" ] && [ -z "$(ls -A "$TORCH_EXTENSIONS_DIR" 2>/dev/null)" ]; then
+        echo "Restoring torch_extensions JIT cache from Drive ($EXT_TAR)..."
+        tar -xf "$EXT_TAR" -C "$TORCH_EXTENSIONS_DIR"
+    fi
 fi
 
 echo "[1/3] Installing Python dependencies (gsplat, plyfile, lpips, opencv, scipy)..."
@@ -65,4 +72,8 @@ fi
 echo "[3/3] Installing altcrop-3dgs editable package & running self-tests..."
 python -m pip install -q --no-deps -e "$ROOT_DIR"
 python "$SCRIPT_DIR/verify_repo.py"
+if [ -n "$EXT_TAR" ] && [ ! -f "$EXT_TAR" ] && [ -n "$(ls -A "$TORCH_EXTENSIONS_DIR" 2>/dev/null)" ]; then
+    echo "Caching compiled torch_extensions to Drive ($EXT_TAR)..."
+    tar -cf "$EXT_TAR.tmp" -C "$TORCH_EXTENSIONS_DIR" . && mv -f "$EXT_TAR.tmp" "$EXT_TAR"
+fi
 echo "=== AltCrop-3DGS Colab L4 Setup Complete ==="

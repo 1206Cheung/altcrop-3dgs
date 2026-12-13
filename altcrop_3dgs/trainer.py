@@ -161,11 +161,14 @@ def _rasterize_frame(
             distloss=distloss,
         )
         # gsplat 1.4/1.5 returns (render_colors, render_alphas, render_normals, normals_from_depth, render_distort, render_median, meta)
+        def _sq(t):
+            return t[0] if (t is not None and t.ndim == 4) else t
+
         render_colors = out[0][0]
         render_alphas = out[1][0, ..., 0]
-        render_normals = out[2][0] if (len(out) > 2 and out[2] is not None) else None
-        surf_normals = out[3][0] if (len(out) > 3 and out[3] is not None) else None
-        render_distort = out[4][0] if (len(out) > 4 and out[4] is not None) else None
+        render_normals = _sq(out[2]) if len(out) > 2 else None
+        surf_normals = _sq(out[3]) if len(out) > 3 else None
+        render_distort = _sq(out[4]) if len(out) > 4 else None
         meta = out[-1]
         rgb = render_colors[..., :3].clamp(0.0, 1.0)
         depth = render_colors[..., 3]
@@ -229,7 +232,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
     lr_final = lr_init * 0.01
 
     use_2dgs = (cfg.mode == "2dgs" and hasattr(gsplat, "rasterization_2dgs"))
-    use_absgrad = (cfg.method == "cropgs")
+    use_absgrad = (cfg.method == "cropgs" and not use_2dgs)
     strategy = gsplat.DefaultStrategy(
         refine_start_iter=500,
         refine_stop_iter=cfg.stop_densify_step,
