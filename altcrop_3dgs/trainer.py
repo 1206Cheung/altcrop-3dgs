@@ -17,6 +17,7 @@ import torch.nn.functional as F
 
 from altcrop_3dgs.data.dataset import MultiViewCropDataset
 from altcrop_3dgs.geometry.losses import (
+    botanical_flatness_loss,
     depth_to_monge_normals,
     edge_aware_depth_smoothness_loss,
     monge_normal_consistency_loss,
@@ -24,7 +25,9 @@ from altcrop_3dgs.geometry.losses import (
     scale_anisotropy_loss,
     ssim_loss,
 )
+from altcrop_3dgs.geometry.mv_consistency import build_neighbor_table, multiview_depth_consistency_loss
 from altcrop_3dgs.geometry.pruning import compute_optical_importance, prune_low_importance_gaussians
+from altcrop_3dgs.geometry.tsdf_band import DynamicTSDFBand
 from altcrop_3dgs.phenotyping.extract import extract_metric_point_cloud, save_ply_xyz_rgb
 from altcrop_3dgs.phenotyping.traits import compute_plant_traits_cm
 
@@ -33,7 +36,7 @@ from altcrop_3dgs.phenotyping.traits import compute_plant_traits_cm
 class TrainConfig:
     scene_dir: str
     output_dir: str
-    method: str = "cropgs"  # 'baseline' or 'cropgs'
+    method: str = "cropgs"  # 'baseline', 'cropgs', or 'cropgs_v2'
     mode: str = "3dgs"  # '3dgs' or '2dgs'
     steps: int = 15_000
     downscale: int = 1
@@ -53,6 +56,18 @@ class TrainConfig:
     lambda_depth_sup: float = 0.05  # Used only when ground-truth/prior depth maps exist
     lambda_2dgs_normal: float = 0.05
     lambda_2dgs_distort: float = 0.01
+    # CropGS-V2 hybrid implicit-explicit & multi-view consistency modules
+    use_exposure_affine: bool = True
+    lambda_exposure_reg: float = 0.01
+    use_tsdf_band: bool = True
+    tsdf_resolution: int = 128
+    tsdf_update_steps: Tuple[int, ...] = (4000, 6500, 9000, 11500)
+    lambda_tsdf_band: float = 0.05
+    use_mv_geo: bool = True
+    mv_every: int = 2
+    lambda_mv_geo: float = 0.05
+    grow_grad2d_v2: float = 0.0005
+    lambda_flatness_v2: float = 0.002
     # Optical-importance pruning (controls floaters & guarantees <200ms render latency)
     prune_step: int = 10_500
     prune_ratio: float = 0.15
@@ -313,19 +328,34 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
     lr_init = optimizers["means"].param_groups[0]["lr"]
     lr_final = lr_init * 0.01
 
+    is_v1 = (cfg.method == "cropgs")
+    is_v2 = (cfg.method == "cropgs_v2")
+    is_cropgs = is_v1 or is_v2
     use_2dgs = (cfg.mode == "2dgs" and hasattr(gsplat, "rasterization_2dgs"))
-    use_absgrad = (cfg.method == "cropgs" and not use_2dgs)
+    use_absgrad = (is_cropgs and not use_2dgs)
+    grow_grad2d = (cfg.grow_grad2d_v2 if is_v2 else 0.0008) if use_absgrad else 0.0002
     strategy = gsplat.DefaultStrategy(
         refine_start_iter=500,
         refine_stop_iter=cfg.stop_densify_step,
         refine_every=100,
         reset_every=3000,
         absgrad=use_absgrad,
-        grow_grad2d=0.0008 if use_absgrad else 0.0002,
+        grow_grad2d=grow_grad2d,
         key_for_gradient="gradient_2dgs" if use_2dgs else "means2d",
     )
     strategy.check_sanity(params, optimizers)
     strategy_state = strategy.initialize_state(scene_scale=dataset.scene_extent)
+
+    # CropGS-V2 auxiliary modules (separate from strategy params/optimizers)
+    exp_A = exp_b = exp_opt = None
+    if is_v2 and cfg.use_exposure_affine:
+        n_fr = len(dataset.frames)
+        exp_A = torch.nn.Parameter(torch.zeros((n_fr, 3, 3), dtype=torch.float32, device=device))
+        exp_b = torch.nn.Parameter(torch.zeros((n_fr, 3), dtype=torch.float32, device=device))
+        exp_opt = torch.optim.Adam([exp_A, exp_b], lr=1e-3, eps=1e-15)
+
+    tsdf_band = DynamicTSDFBand(resolution=cfg.tsdf_resolution, trunc_voxels=4.0, device=device) if (is_v2 and cfg.use_tsdf_band) else None
+    neighbor_table = build_neighbor_table(dataset.frames, dataset.train_indices, k_neighbors=4) if (is_v2 and cfg.use_mv_geo) else {}
 
     # Track multi-view visibility statistics for optical-importance pruning
     accum_vis_weight = torch.zeros(len(params["means"]), dtype=torch.float32, device=device)
@@ -360,6 +390,9 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
         "loss_depth_sup",
         "loss_2dgs_normal",
         "loss_2dgs_distort",
+        "loss_tsdf",
+        "loss_mv_geo",
+        "loss_exp_reg",
         "val_psnr",
         "val_ssim",
     ]
@@ -376,6 +409,26 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             optimizers["means"].param_groups[0]["lr"] = lr_cur
             active_sh = min(cfg.sh_degree, step // 1000)
 
+            # Periodic TSDF narrow-band update for CropGS-V2
+            if tsdf_band is not None and step in cfg.tsdf_update_steps:
+                tsdf_picks = np.linspace(0, len(train_ids) - 1, min(24, len(train_ids)), dtype=int)
+                d_list, a_list, k_list, w2c_list = [], [], [], []
+                with torch.no_grad():
+                    for p_i in tsdf_picks:
+                        t_idx = train_ids[int(p_i)]
+                        tfr = dataset.frames[t_idx]
+                        tK = torch.from_numpy(tfr.K).to(device)
+                        tw2c = torch.from_numpy(tfr.w2c).to(device)
+                        _, td, ta, _, _, _, _ = _rasterize_frame(
+                            params, tK, tw2c, tfr.width, tfr.height, sh_degree=active_sh, mode=cfg.mode, absgrad=False, distloss=False
+                        )
+                        d_list.append(td)
+                        a_list.append(ta)
+                        k_list.append(tK)
+                        w2c_list.append(tw2c)
+                    tsdf_band.update_from_views(d_list, a_list, k_list, w2c_list, params["means"])
+                print(f"[Step {step}] DynamicTSDFBand updated (voxel_size={tsdf_band.voxel_size:.4f})", flush=True)
+
             idx = int(rng.choice(train_ids))
             fr = dataset.frames[idx]
             gt_rgb_np, mask_np, gt_depth_np = dataset.load_frame_tensors(idx, cache=True)
@@ -385,7 +438,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             w2c_t = torch.from_numpy(fr.w2c).to(device)
 
             densifying = step < cfg.stop_densify_step
-            use_distloss = use_2dgs and cfg.method == "cropgs" and cfg.lambda_2dgs_distort > 0
+            use_distloss = use_2dgs and is_cropgs and cfg.lambda_2dgs_distort > 0
             rgb, depth, alpha, meta, r_norm, s_norm, r_distort = _rasterize_frame(
                 params,
                 K_t,
@@ -400,21 +453,34 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             if densifying:
                 strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=meta)
 
+            # Optional per-view exposure affine correction (CropGS-V2)
+            v_exp_reg = 0.0
+            rgb_photo = rgb
+            loss_exp = None
+            if exp_A is not None and exp_b is not None:
+                mat_exp = torch.eye(3, device=device, dtype=torch.float32) + exp_A[idx]
+                rgb_photo = (rgb @ mat_exp.T + exp_b[idx]).clamp(0.0, 1.0)
+                loss_exp = cfg.lambda_exposure_reg * (exp_A[idx].pow(2).mean() + exp_b[idx].pow(2).mean())
+                v_exp_reg = float(loss_exp.item())
+
             # Photometric loss (foreground masked if masks exist)
             v_mask = 0.0
             if mask_np is not None:
                 mask_t = torch.from_numpy(mask_np).to(device)
-                l1 = (rgb - gt_rgb).abs().mean(dim=-1)
+                l1 = (rgb_photo - gt_rgb).abs().mean(dim=-1)
                 loss_l1 = (l1 * mask_t).sum() / (mask_t.sum() + 1e-6)
-                loss_ssim = ssim_loss(rgb * mask_t[..., None], gt_rgb * mask_t[..., None])
+                loss_ssim = ssim_loss(rgb_photo * mask_t[..., None], gt_rgb * mask_t[..., None])
                 # Encourage clean alpha silhouette against mask
                 loss_mask = F.l1_loss(alpha, mask_t)
                 v_mask = float(loss_mask.item())
                 loss = (1.0 - cfg.lambda_ssim) * loss_l1 + cfg.lambda_ssim * loss_ssim + 0.1 * loss_mask
             else:
-                loss_l1 = F.l1_loss(rgb, gt_rgb)
-                loss_ssim = ssim_loss(rgb, gt_rgb)
+                loss_l1 = F.l1_loss(rgb_photo, gt_rgb)
+                loss_ssim = ssim_loss(rgb_photo, gt_rgb)
                 loss = (1.0 - cfg.lambda_ssim) * loss_l1 + cfg.lambda_ssim * loss_ssim
+
+            if loss_exp is not None:
+                loss = loss + loss_exp
 
             v_l1 = float(loss_l1.item())
             v_ssim = float(loss_ssim.item())
@@ -425,25 +491,34 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             v_dsup = 0.0
             v_2d_n = 0.0
             v_2d_d = 0.0
+            v_tsdf = 0.0
+            v_mv_geo = 0.0
 
             # CropGS geometric & occlusion-aware regularizers
-            if cfg.method == "cropgs" and step >= cfg.geo_warmup_steps:
+            if is_cropgs and step >= cfg.geo_warmup_steps:
                 ramp = min(1.0, (step - cfg.geo_warmup_steps) / 1000.0)
-                if cfg.lambda_monge_normal > 0:
+                monge_w = (cfg.lambda_monge_normal * 0.3) if is_v2 else cfg.lambda_monge_normal
+                ds_w = (cfg.lambda_depth_smooth * 0.25) if is_v2 else cfg.lambda_depth_smooth
+                eb = 14.0 if is_v2 else 8.0
+                if monge_w > 0:
                     l_monge = monge_normal_consistency_loss(
-                        depth, gt_rgb, fx=float(fr.K[0, 0]), fy=float(fr.K[1, 1]), alpha=alpha
+                        depth, gt_rgb, fx=float(fr.K[0, 0]), fy=float(fr.K[1, 1]), alpha=alpha, edge_beta=eb
                     )
                     v_monge = float(l_monge.item())
-                    loss = loss + ramp * cfg.lambda_monge_normal * l_monge
-                if cfg.lambda_depth_smooth > 0:
-                    l_ds = edge_aware_depth_smoothness_loss(depth, gt_rgb, alpha=alpha)
+                    loss = loss + ramp * monge_w * l_monge
+                if ds_w > 0:
+                    l_ds = edge_aware_depth_smoothness_loss(depth, gt_rgb, alpha=alpha, edge_beta=eb)
                     v_ds = float(l_ds.item())
-                    loss = loss + ramp * cfg.lambda_depth_smooth * l_ds
+                    loss = loss + ramp * ds_w * l_ds
                 if cfg.lambda_opacity_entropy > 0:
                     l_ent = opacity_entropy_loss(torch.sigmoid(params["opacities"]))
                     v_ent = float(l_ent.item())
                     loss = loss + ramp * cfg.lambda_opacity_entropy * l_ent
-                if cfg.lambda_scale_aniso > 0:
+                if is_v2 and cfg.lambda_flatness_v2 > 0:
+                    l_aniso = botanical_flatness_loss(params["scales"])
+                    v_aniso = float(l_aniso.item())
+                    loss = loss + ramp * cfg.lambda_flatness_v2 * l_aniso
+                elif is_v1 and cfg.lambda_scale_aniso > 0:
                     l_aniso = scale_anisotropy_loss(params["scales"])
                     v_aniso = float(l_aniso.item())
                     loss = loss + ramp * cfg.lambda_scale_aniso * l_aniso
@@ -464,14 +539,43 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                     v_2d_d = float(l_2d_d.item())
                     loss = loss + ramp * cfg.lambda_2dgs_distort * l_2d_d
 
+                # CropGS-V2: Dynamic TSDF narrow-band constraint
+                if tsdf_band is not None and tsdf_band.initialized and cfg.lambda_tsdf_band > 0:
+                    bw = 4.0 if step < 6500 else (2.5 if step < 9000 else 1.5)
+                    l_tsdf = tsdf_band.band_loss(params["means"], torch.sigmoid(params["opacities"]), band_width_voxels=bw)
+                    v_tsdf = float(l_tsdf.item())
+                    loss = loss + ramp * cfg.lambda_tsdf_band * l_tsdf
+
+                # CropGS-V2: Multi-view depth reprojection consistency
+                if is_v2 and cfg.use_mv_geo and cfg.lambda_mv_geo > 0 and (step % max(cfg.mv_every, 1) == 0):
+                    neighs = neighbor_table.get(idx, [])
+                    if neighs:
+                        j_idx = int(rng.choice(neighs))
+                        jfr = dataset.frames[j_idx]
+                        j_rgb_np, _, _ = dataset.load_frame_tensors(j_idx, cache=True)
+                        j_rgb = torch.from_numpy(j_rgb_np).to(device)
+                        jK = torch.from_numpy(jfr.K).to(device)
+                        jw2c = torch.from_numpy(jfr.w2c).to(device)
+                        with torch.no_grad():
+                            _, dj, aj, _, _, _, _ = _rasterize_frame(
+                                params, jK, jw2c, jfr.width, jfr.height, sh_degree=active_sh, mode=cfg.mode, absgrad=False, distloss=False
+                            )
+                        c2w_i = torch.from_numpy(fr.c2w).to(device)
+                        l_mv = multiview_depth_consistency_loss(depth, alpha, gt_rgb, K_t, c2w_i, dj, aj, j_rgb, jK, jw2c)
+                        v_mv_geo = float(l_mv.item())
+                        loss = loss + ramp * cfg.lambda_mv_geo * l_mv
+
             loss.backward()
 
             for opt in optimizers.values():
                 opt.step()
                 opt.zero_grad(set_to_none=True)
+            if exp_opt is not None:
+                exp_opt.step()
+                exp_opt.zero_grad(set_to_none=True)
 
             # Accumulate multi-view visibility for optical-importance pruning
-            if cfg.method == "cropgs" and vis_start <= step <= cfg.prune_step:
+            if is_cropgs and vis_start <= step <= cfg.prune_step:
                 n_cur = len(params["means"])
                 if len(accum_vis_weight) != n_cur:
                     accum_vis_weight = torch.zeros(n_cur, dtype=torch.float32, device=device)
@@ -489,9 +593,13 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                 )
 
             # One-shot optical-importance pruning right after densification finishes
-            if cfg.method == "cropgs" and step == cfg.prune_step and cfg.prune_ratio > 0:
+            if is_cropgs and step == cfg.prune_step and cfg.prune_ratio > 0:
                 if len(accum_vis_weight) == len(params["means"]):
                     imp = compute_optical_importance(params["opacities"], params["scales"], accum_vis_weight, vis_count)
+                    if tsdf_band is not None and tsdf_band.initialized:
+                        sdf_v, w_v = tsdf_band.query_sdf_and_weight(params["means"])
+                        oob = (w_v > 1.0).float() * F.relu(sdf_v.abs() - 2.0 * tsdf_band.voxel_size) / max(tsdf_band.voxel_size, 1e-5)
+                        imp = imp / (1.0 + 2.5 * oob)
                     n_rem, n_keep = prune_low_importance_gaussians(
                         params,
                         optimizers,
@@ -552,6 +660,9 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                         "loss_depth_sup": f"{v_dsup:.6f}",
                         "loss_2dgs_normal": f"{v_2d_n:.6f}",
                         "loss_2dgs_distort": f"{v_2d_d:.6f}",
+                        "loss_tsdf": f"{v_tsdf:.6f}",
+                        "loss_mv_geo": f"{v_mv_geo:.6f}",
+                        "loss_exp_reg": f"{v_exp_reg:.6f}",
                         "val_psnr": val_psnr_str,
                         "val_ssim": val_ssim_str,
                     }
@@ -578,7 +689,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
     except Exception:
         pass
 
-    psnrs, ssims, lpipss, render_ms_list = [], [], [], []
+    psnrs, psnrs_exp, ssims, lpipss, render_ms_list = [], [], [], [], []
     per_view_metrics: List[Dict[str, object]] = []
     render_dir = out_dir / "test_renders"
     vis_dir = out_dir / "visual_assets"
@@ -613,6 +724,20 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                 render_ms_list.append(dt_ms)
 
             v_psnr = _psnr(rgb, gt_rgb)
+            v_psnr_exp = None
+            if is_v2 and cfg.use_exposure_affine and fr.width >= 4:
+                half_w = fr.width // 2
+                x_fit = rgb[:, :half_w, :].reshape(-1, 3)
+                y_fit = gt_rgb[:, :half_w, :].reshape(-1, 3)
+                ones = torch.ones((x_fit.shape[0], 1), device=device, dtype=torch.float32)
+                x_aug = torch.cat([x_fit, ones], dim=-1)
+                coef = torch.linalg.lstsq(x_aug, y_fit).solution  # (4, 3)
+                x_eval = rgb[:, half_w:, :].reshape(-1, 3)
+                ones_e = torch.ones((x_eval.shape[0], 1), device=device, dtype=torch.float32)
+                pred_aligned = (torch.cat([x_eval, ones_e], dim=-1) @ coef).clamp(0.0, 1.0)
+                v_psnr_exp = _psnr(pred_aligned, gt_rgb[:, half_w:, :].reshape(-1, 3))
+                psnrs_exp.append(v_psnr_exp)
+
             v_ssim_val = float(1.0 - ssim_loss(rgb, gt_rgb).item())
             v_lpips_val = None
             psnrs.append(v_psnr)
@@ -630,6 +755,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                     "width": int(fr.width),
                     "height": int(fr.height),
                     "psnr": v_psnr,
+                    "psnr_exposure_aligned": v_psnr_exp,
                     "ssim": v_ssim_val,
                     "lpips": v_lpips_val,
                     "render_ms": dt_ms,
@@ -672,21 +798,29 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
     save_ply_xyz_rgb(ply_path, xyz_metric, rgb_metric)
     traits = compute_plant_traits_cm(xyz_metric, up_axis=2, unit_to_cm=100.0)
 
+    tsdf_ply_name = None
+    if tsdf_band is not None and tsdf_band.initialized:
+        tsdf_xyz = tsdf_band.export_surface_points(dataset.scene_origin, dataset.scene_scale)
+        if len(tsdf_xyz) > 0:
+            tsdf_ply_name = "tsdf_surface.ply"
+            save_ply_xyz_rgb(out_dir / tsdf_ply_name, tsdf_xyz, np.full_like(tsdf_xyz, 0.6))
+
     ckpt_path = None
     if cfg.save_checkpoint:
         ckpt_path = out_dir / "gaussians_final.pt"
-        torch.save(
-            {
-                "params": {k: v.detach().cpu() for k, v in params.items()},
-                "scene_origin": dataset.scene_origin.tolist(),
-                "scene_scale": float(dataset.scene_scale),
-                "mode": cfg.mode,
-                "method": cfg.method,
-                "sh_degree": cfg.sh_degree,
-                "steps": cfg.steps,
-            },
-            ckpt_path,
-        )
+        ckpt_payload = {
+            "params": {k: v.detach().cpu() for k, v in params.items()},
+            "scene_origin": dataset.scene_origin.tolist(),
+            "scene_scale": float(dataset.scene_scale),
+            "mode": cfg.mode,
+            "method": cfg.method,
+            "sh_degree": cfg.sh_degree,
+            "steps": cfg.steps,
+        }
+        if exp_A is not None and exp_b is not None:
+            ckpt_payload["exp_A"] = exp_A.detach().cpu()
+            ckpt_payload["exp_b"] = exp_b.detach().cpu()
+        torch.save(ckpt_payload, ckpt_path)
 
     metrics = {
         "scene_dir": str(cfg.scene_dir),
@@ -696,6 +830,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
         "downscale": cfg.downscale,
         "seed": cfg.seed,
         "psnr": float(np.mean(psnrs)),
+        "psnr_exposure_aligned": float(np.mean(psnrs_exp)) if psnrs_exp else None,
         "ssim": float(np.mean(ssims)),
         "lpips": float(np.mean(lpipss)) if lpipss else None,
         "num_gaussians": int(len(params["means"])),
@@ -714,6 +849,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             "per_view_metrics_json": "per_view_metrics.json",
             "visual_assets_dir": "visual_assets",
             "point_cloud_metric_ply": "point_cloud_metric.ply",
+            "tsdf_surface_ply": tsdf_ply_name,
             "checkpoint_pt": "gaussians_final.pt" if ckpt_path is not None else None,
         },
     }

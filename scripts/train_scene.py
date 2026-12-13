@@ -11,7 +11,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Train AltCrop-3DGS on a multi-view crop scene")
     p.add_argument("--scene-dir", required=True, help="Scene directory (transforms.json or COLMAP sparse/0)")
     p.add_argument("--output-dir", required=True, help="Output directory for metrics, renders, and point_cloud_metric.ply")
-    p.add_argument("--method", choices=["baseline", "cropgs"], default="cropgs")
+    p.add_argument("--method", choices=["baseline", "cropgs", "cropgs_v2"], default="cropgs")
     p.add_argument("--mode", choices=["3dgs", "2dgs"], default="3dgs")
     p.add_argument("--steps", type=int, default=15000)
     p.add_argument("--downscale", type=int, default=1)
@@ -29,6 +29,10 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--log-every", type=int, default=250)
     p.add_argument("--val-every", type=int, default=1000)
     p.add_argument("--no-save-checkpoint", action="store_true")
+    p.add_argument("--no-exposure-affine", action="store_true")
+    p.add_argument("--no-tsdf-band", action="store_true")
+    p.add_argument("--no-mv-geo", action="store_true")
+    p.add_argument("--tsdf-res", type=int, default=128)
     return p.parse_args()
 
 
@@ -55,6 +59,10 @@ def main() -> None:
         log_every=a.log_every,
         val_every=a.val_every,
         save_checkpoint=not a.no_save_checkpoint,
+        use_exposure_affine=not a.no_exposure_affine,
+        use_tsdf_band=not a.no_tsdf_band,
+        use_mv_geo=not a.no_mv_geo,
+        tsdf_resolution=a.tsdf_res,
     )
     train_and_evaluate(cfg)
 

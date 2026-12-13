@@ -11,8 +11,9 @@ import numpy as np
 from PIL import Image
 import torch
 
-from altcrop_3dgs.data.dataset import MultiViewCropDataset
+from altcrop_3dgs.data.dataset import CameraFrame, MultiViewCropDataset
 from altcrop_3dgs.geometry.losses import (
+    botanical_flatness_loss,
     depth_to_monge_normals,
     edge_aware_depth_smoothness_loss,
     monge_normal_consistency_loss,
@@ -20,11 +21,15 @@ from altcrop_3dgs.geometry.losses import (
     scale_anisotropy_loss,
     ssim_loss,
 )
+from altcrop_3dgs.geometry.mv_consistency import build_neighbor_table, multiview_depth_consistency_loss
 from altcrop_3dgs.geometry.pruning import compute_optical_importance, prune_low_importance_gaussians
+from altcrop_3dgs.geometry.tsdf_band import DynamicTSDFBand
 from altcrop_3dgs.phenotyping.extract import extract_metric_point_cloud, save_ply_xyz_rgb
 from altcrop_3dgs.phenotyping.traits import (
     apply_transform_4x4,
+    compute_nerfstudio_norm_4x4,
     compute_plant_traits_cm,
+    crop_with_selection_polygon,
     evaluate_geometry_against_gt,
     evaluate_uav3dcrop_plots,
     select_and_align_to_gt,
@@ -45,12 +50,14 @@ def test_losses_and_pruning():
     l_monge = monge_normal_consistency_loss(depth, gt, fx=100.0, fy=100.0, alpha=alpha)
     l_ds = edge_aware_depth_smoothness_loss(depth, gt, alpha=alpha)
     op = torch.randn(2000, requires_grad=True)
-    sc = torch.randn(2000, 3, requires_grad=True) * 0.5
+    sc = (torch.randn(2000, 3) * 0.5).requires_grad_(True)
     l_ent = opacity_entropy_loss(torch.sigmoid(op))
     l_aniso = scale_anisotropy_loss(sc)
-    total = l_ssim + l_monge + l_ds + l_ent + l_aniso
+    l_flat = botanical_flatness_loss(sc)
+    total = l_ssim + l_monge + l_ds + l_ent + l_aniso + l_flat
     total.backward()
     assert depth.grad is not None and torch.isfinite(depth.grad).all()
+    assert sc.grad is not None and torch.isfinite(sc.grad).all()
 
     # Test pruning updates params and Adam state consistently
     params = {"means": torch.nn.Parameter(torch.randn(2000, 3)), "opacities": torch.nn.Parameter(torch.randn(2000)), "scales": torch.nn.Parameter(torch.randn(2000, 3))}
@@ -163,6 +170,84 @@ def test_dataset_and_phenotyping():
         )
         geo_aligned = evaluate_geometry_against_gt(aligned_xyz, gt_xyz, unit_to_cm=100.0)
         assert align_info["final_in_box_ratio"] > 0.95 and geo_aligned["chamfer_mean_cm"] < 1.0
+
+        # Test Nerfstudio T_ns + _trans.txt + SelectionPolygonVolume with 10m room background (must NOT shrink room)
+        ns_json = root / "ns_transforms.json"
+        ns_frames = []
+        for ang in np.linspace(0, 2 * np.pi, 8, endpoint=False):
+            c2w = np.eye(4, dtype=np.float64)
+            # Tilt camera up axis slightly away from Z to test Rodrigues up->+Z orientation
+            c2w[:3, 1] = np.array([0.0, 0.2, 0.9797959])
+            c2w[:3, 3] = np.array([3.5 * np.cos(ang) + 2.0, 3.5 * np.sin(ang) - 1.0, 1.5])
+            ns_frames.append({"file_path": "images/frame_00.png", "transform_matrix": c2w.tolist()})
+        ns_json.write_text(json.dumps({"frames": ns_frames}), encoding="utf-8")
+        t_ns = compute_nerfstudio_norm_4x4(ns_json, orient_up=True)
+        ns_to_lidar = np.array(
+            [[-1.34, 0.67, -0.03, -0.19], [-0.67, -1.34, -0.03, 2.39], [-0.04, -0.01, 1.50, 70.25], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        t_world_to_lidar = ns_to_lidar @ t_ns
+        t_lidar_to_world = np.linalg.inv(t_world_to_lidar)
+        gt_in_world = apply_transform_4x4(gt_xyz, t_lidar_to_world)
+        room_bg = rng.uniform(-10.0, 10.0, size=(8000, 3)).astype(np.float32)
+        pred_with_room = np.vstack([gt_in_world, room_bg])
+
+        crop_json = root / "crop_vol.json"
+        crop_json.write_text(
+            json.dumps(
+                {
+                    "axis_min": -0.05,
+                    "axis_max": 1.25,
+                    "bounding_polygon": [[-0.4, -0.4, 0.0], [0.4, -0.4, 0.0], [0.4, 0.4, 0.0], [-0.4, 0.4, 0.0]],
+                    "orthogonal_axis": "Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+        aligned_ns, _, ns_info = select_and_align_to_gt(
+            pred_with_room, gt_xyz, trans_mat=ns_to_lidar, transforms_json=ns_json, crop_json=crop_json, auto_align=True
+        )
+        assert ns_info["selected_candidate"] == "trans_x_Tns_up", f"Got {ns_info['selected_candidate']}"
+        assert ns_info["icp_refined"] is False, f"Unexpected ICP refinement: {ns_info}"
+        cropped_ns, _ = crop_with_selection_polygon(aligned_ns, crop_json)
+        geo_ns = evaluate_geometry_against_gt(cropped_ns, gt_xyz, unit_to_cm=100.0)
+        ns_traits = compute_plant_traits_cm(cropped_ns, up_axis=2, unit_to_cm=100.0)
+        gt_ns_traits = compute_plant_traits_cm(gt_xyz, up_axis=2, unit_to_cm=100.0)
+        assert geo_ns["chamfer_mean_cm"] < 1.0 and abs(ns_traits["plant_height_cm"] - gt_ns_traits["plant_height_cm"]) < 2.0
+
+        # Test DynamicTSDFBand + Multiview Consistency (CropGS-V2)
+        tsdf = DynamicTSDFBand(resolution=24, trunc_voxels=3.0, device="cpu")
+        K_tsdf = torch.tensor([[60.0, 0.0, 32.0], [0.0, 60.0, 32.0], [0.0, 0.0, 1.0]], dtype=torch.float32)
+        w2c_1 = torch.eye(4, dtype=torch.float32)
+        w2c_1[2, 3] = 2.0
+        w2c_2 = torch.eye(4, dtype=torch.float32)
+        w2c_2[0, 3] = 0.2
+        w2c_2[2, 3] = 2.0
+        d_map = torch.full((64, 64), 2.0, dtype=torch.float32)
+        a_map = torch.ones((64, 64), dtype=torch.float32)
+        pts_m = torch.nn.Parameter(torch.cat([torch.rand(100, 3) * 0.4 - 0.2, torch.tensor([[0.0, 0.0, 0.8]])], dim=0))
+        tsdf.update_from_views([d_map, d_map], [a_map, a_map], [K_tsdf, K_tsdf], [w2c_1, w2c_2], pts_m)
+        assert tsdf.initialized
+        l_tsdf = tsdf.band_loss(pts_m, torch.ones(len(pts_m)), band_width_voxels=1.0)
+        l_tsdf.backward()
+        assert pts_m.grad is not None and torch.isfinite(pts_m.grad).all()
+        surf_pts = tsdf.export_surface_points(np.zeros(3), 1.0, min_weight=1.0)
+        assert len(surf_pts) > 0
+
+        fr_list = [
+            CameraFrame("a.png", 64, 64, K_tsdf.numpy(), w2c_1.numpy(), np.linalg.inv(w2c_1.numpy())),
+            CameraFrame("b.png", 64, 64, K_tsdf.numpy(), w2c_2.numpy(), np.linalg.inv(w2c_2.numpy())),
+        ]
+        ntab = build_neighbor_table(fr_list, [0, 1], k_neighbors=1)
+        assert ntab[0] == [1] and ntab[1] == [0]
+        d_req = torch.full((64, 64), 2.05, dtype=torch.float32, requires_grad=True)
+        rgb_const = torch.full((64, 64, 3), 0.5, dtype=torch.float32)
+        l_mv = multiview_depth_consistency_loss(
+            d_req, a_map, rgb_const, K_tsdf, torch.from_numpy(fr_list[0].c2w),
+            d_map, a_map, rgb_const, K_tsdf, w2c_2, num_samples=512
+        )
+        l_mv.backward()
+        assert d_req.grad is not None and torch.isfinite(d_req.grad).all() and l_mv.item() > 0.0
 
         # Test visual asset exporter (gt, pred, error, depth, depth_vis, normal_vis, 2dgs_normal_vis)
         vis_dir = root / "visual_assets"

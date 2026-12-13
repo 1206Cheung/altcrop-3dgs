@@ -11,6 +11,7 @@ from altcrop_3dgs.data.dataset import load_ply_xyz_rgb
 from altcrop_3dgs.phenotyping.traits import (
     apply_transform_4x4,
     compute_plant_traits_cm,
+    crop_with_selection_polygon,
     evaluate_geometry_against_gt,
     evaluate_uav3dcrop_plots,
     load_transform_4x4,
@@ -26,7 +27,8 @@ def parse_args() -> argparse.Namespace:
     # LiDAR / GaussianPlant GT args
     p.add_argument("--gt-ply", default=None, help="Ground-truth LiDAR or branch/leaf .ply")
     p.add_argument("--trans-txt", default=None, help="Optional 4x4 alignment matrix (e.g. Plant-NeRFs *_trans.txt)")
-    p.add_argument("--transforms-json", default=None, help="Optional transforms.json to read applied_transform")
+    p.add_argument("--transforms-json", default=None, help="Optional transforms.json to read applied_transform & T_ns")
+    p.add_argument("--crop-json", default=None, help="Optional Open3D SelectionPolygonVolume JSON (e.g. CCL-*.json)")
     p.add_argument("--invert-trans", action="store_true", help="Invert 4x4 alignment matrix before applying to pred")
     p.add_argument("--no-auto-align", action="store_true", help="Disable automatic orientation selection & ICP fallback")
     p.add_argument("--unit-to-cm", type=float, default=100.0, help="Coordinate unit to cm multiplier (100 for meters)")
@@ -68,19 +70,31 @@ def main() -> None:
                     gt_xyz,
                     trans_mat=mat,
                     applied_transform=applied_t,
+                    transforms_json=a.transforms_json,
+                    crop_json=a.crop_json,
                     auto_align=True,
                 )
         else:
             pred_aligned = pred_xyz
 
-        geo = evaluate_geometry_against_gt(pred_aligned, gt_xyz, unit_to_cm=a.unit_to_cm)
-        if len(gt_xyz) > 0 and len(pred_aligned) > 0:
+        poly_cnt = None
+        if a.crop_json and Path(a.crop_json).exists():
+            pred_poly, _ = crop_with_selection_polygon(pred_aligned, a.crop_json)
+            poly_cnt = int(len(pred_poly))
+            pred_eval = pred_poly if poly_cnt >= 10 else pred_aligned
+        else:
+            pred_eval = pred_aligned
+
+        geo = evaluate_geometry_against_gt(pred_eval, gt_xyz, unit_to_cm=a.unit_to_cm)
+        if poly_cnt is not None and poly_cnt >= 10:
+            pred_for_traits = pred_eval
+        elif len(gt_xyz) > 0 and len(pred_eval) > 0:
             bmin = gt_xyz.min(axis=0) - 0.10
             bmax = gt_xyz.max(axis=0) + 0.10
-            in_box = np.all((pred_aligned >= bmin) & (pred_aligned <= bmax), axis=1)
-            pred_for_traits = pred_aligned[in_box] if int(in_box.sum()) >= 10 else pred_aligned
+            in_box = np.all((pred_eval >= bmin) & (pred_eval <= bmax), axis=1)
+            pred_for_traits = pred_eval[in_box] if int(in_box.sum()) >= 10 else pred_eval
         else:
-            pred_for_traits = pred_aligned
+            pred_for_traits = pred_eval
         gt_traits = compute_plant_traits_cm(gt_xyz, up_axis=a.up_axis, unit_to_cm=a.unit_to_cm)
         pred_traits = compute_plant_traits_cm(pred_for_traits, up_axis=a.up_axis, unit_to_cm=a.unit_to_cm)
         trait_errors = {
@@ -92,6 +106,7 @@ def main() -> None:
             "mode": "lidar",
             "pred_ply": a.pred_ply,
             "gt_ply": a.gt_ply,
+            "polygon_cropped_points": poly_cnt,
             "alignment": align_info,
             "geometry": geo,
             "gt_traits_cm": gt_traits,

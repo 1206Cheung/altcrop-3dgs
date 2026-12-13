@@ -65,16 +65,20 @@ run_one_plantnerf() {
         --downscale 1 \
         --seed "$SEED"
 
-    # Evaluate against LiDAR ground truth + alignment matrix
+    # Evaluate against LiDAR ground truth + alignment matrix + official polygon crop
     local gt_ply="$gt_dir/${scene}.ply"
     local trans_txt="$gt_dir/${scene}_trans.txt"
+    local crop_json="$gt_dir/${scene}.json"
     if [ -f "$gt_ply" ] && [ -f "$trans_txt" ]; then
+        local crop_args=()
+        [ -f "$crop_json" ] && crop_args+=(--crop-json "$crop_json")
         python scripts/eval_phenotyping.py \
             --mode lidar \
             --pred-ply "$local_run/point_cloud_metric.ply" \
             --gt-ply "$gt_ply" \
             --trans-txt "$trans_txt" \
             --transforms-json "$img_dir/transforms.json" \
+            "${crop_args[@]}" \
             --unit-to-cm 100.0 \
             --out-json "$local_run/lidar_eval.json"
     fi
@@ -144,6 +148,57 @@ if [ "$SUITE" = "plantnerfs" ] || [ "$SUITE" = "all" ]; then
         run_one_plantnerf "$sc" cropgs 3dgs
         run_one_plantnerf "$sc" cropgs 2dgs
     done
+fi
+
+if [ "$SUITE" = "v2" ]; then
+    for sc in \
+        "CCL-scannned-data-single-img-50-qual-90-processed" \
+        "CCL-scanned-data-outdoor-stage2-low-height-processed" \
+        "CCL-scanned-data-multiple-polycam-images-processed"; do
+        run_one_plantnerf "$sc" cropgs_v2 3dgs
+    done
+fi
+
+if [ "$SUITE" = "re_eval" ]; then
+    echo ">>> Re-evaluating all existing Plant-NeRFs PLYs with official T_ns + polygon crop..."
+    for sc in \
+        "CCL-scannned-data-single-img-50-qual-90-processed" \
+        "CCL-scanned-data-outdoor-stage2-low-height-processed" \
+        "CCL-scanned-data-multiple-polycam-images-processed"; do
+        gt_dir="$DATA_ROOT/Plant-NeRFs/Dataset/Ground Truth Point Clouds And Alignment Matrices/$sc"
+        img_dir="$DATA_ROOT/Plant-NeRFs/Dataset/Images and Poses/$sc"
+        for run_dir in "$SYNC_DIR/plantnerfs/${sc}__"*; do
+            [ -f "$run_dir/point_cloud_metric.ply" ] || continue
+            echo ">>> Official eval: $(basename "$run_dir")"
+            crop_args=()
+            [ -f "$gt_dir/${sc}.json" ] && crop_args+=(--crop-json "$gt_dir/${sc}.json")
+            python scripts/eval_phenotyping.py \
+                --mode lidar \
+                --pred-ply "$run_dir/point_cloud_metric.ply" \
+                --gt-ply "$gt_dir/${sc}.ply" \
+                --trans-txt "$gt_dir/${sc}_trans.txt" \
+                --transforms-json "$img_dir/transforms.json" \
+                "${crop_args[@]}" \
+                --unit-to-cm 100.0 \
+                --out-json "$run_dir/lidar_eval_official.json" >/dev/null
+        done
+    done
+    python -c "
+import glob, json, os
+sync = '$SYNC_DIR/plantnerfs'
+print(f'{\"Run\":<75} | {\"Align\":<20} | {\"PolyPts\":>8} | {\"CD(cm)\":>6} | {\"F1@2cm\":>6} | {\"F1@5cm\":>6} | {\"H_err(cm)\":>9}')
+print('-'*145)
+for p in sorted(glob.glob(f'{sync}/*/lidar_eval_official.json')):
+    d = json.load(open(p))
+    tag = os.path.basename(os.path.dirname(p))
+    al = (d.get('alignment') or {}).get('selected_candidate', '-')
+    pp = d.get('polygon_cropped_points') or 0
+    cd = d['geometry'].get('chamfer_mean_cm', -1)
+    f2 = d['geometry'].get('f1_2cm', 0)*100
+    f5 = d['geometry'].get('f1_5cm', 0)*100
+    he = d['trait_errors_cm'].get('height_abs_err_cm', -1)
+    print(f'{tag:<75} | {al:<20} | {pp:8d} | {cd:6.2f} | {f2:5.1f}% | {f5:5.1f}% | {he:9.2f}')
+"
 fi
 
 if [ "$SUITE" = "gaussianplant" ] || [ "$SUITE" = "all" ]; then

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -38,7 +39,84 @@ def _as_4x4(mat: np.ndarray) -> np.ndarray:
     raise ValueError(f"Expected 3x4 or 4x4 matrix, got {m.shape}")
 
 
-def _umeyama_4x4(src: np.ndarray, dst: np.ndarray, with_scale: bool = True) -> np.ndarray:
+def _rodrigues_align_z(up: np.ndarray) -> np.ndarray:
+    """Return 3x3 rotation mapping unit vector `up` to +Z [0, 0, 1]."""
+    u = np.asarray(up, dtype=np.float64)
+    nrm = float(np.linalg.norm(u))
+    if nrm < 1e-8:
+        return np.eye(3, dtype=np.float64)
+    u = u / nrm
+    target = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    v = np.cross(u, target)
+    c = float(np.dot(u, target))
+    if float(np.linalg.norm(v)) < 1e-8:
+        return np.eye(3, dtype=np.float64) if c > 0.0 else np.diag([1.0, -1.0, -1.0])
+    vx = np.array(
+        [[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + vx + (vx @ vx) * (1.0 / (1.0 + c))
+
+
+def compute_nerfstudio_norm_4x4(transforms_json_path: str | Path, orient_up: bool = True) -> np.ndarray:
+    """Compute Nerfstudio's default dataparser pose normalization transform (world -> [-1, 1])."""
+    meta = json.loads(Path(transforms_json_path).read_text(encoding="utf-8"))
+    poses = np.stack([np.asarray(fr["transform_matrix"], dtype=np.float64) for fr in meta["frames"]], axis=0)
+    translation = poses[:, :3, 3].mean(axis=0)
+    if orient_up:
+        up = poses[:, :3, 1].mean(axis=0)
+        rot = _rodrigues_align_z(up)
+    else:
+        rot = np.eye(3, dtype=np.float64)
+    oriented_t = (poses[:, :3, 3] - translation) @ rot.T
+    scale_factor = 1.0 / max(float(np.max(np.abs(oriented_t))), 1e-6)
+    t_ns = np.eye(4, dtype=np.float64)
+    t_ns[:3, :3] = scale_factor * rot
+    t_ns[:3, 3] = -scale_factor * (rot @ translation)
+    return t_ns
+
+
+def crop_with_selection_polygon(xyz: np.ndarray, crop_json_path: str | Path) -> Tuple[np.ndarray, np.ndarray]:
+    """Crop (N, 3) points using an Open3D SelectionPolygonVolume JSON (e.g., Plant-NeRFs CCL-*.json)."""
+    vol = json.loads(Path(crop_json_path).read_text(encoding="utf-8"))
+    if len(xyz) == 0:
+        return xyz, np.zeros(0, dtype=bool)
+    axis_map = {"X": 0, "Y": 1, "Z": 2}
+    orth_ax = axis_map.get(str(vol.get("orthogonal_axis", "Z")).upper(), 2)
+    a_min = float(vol["axis_min"])
+    a_max = float(vol["axis_max"])
+    poly = np.asarray(vol["bounding_polygon"], dtype=np.float64)
+    plane_axes = [i for i in (0, 1, 2) if i != orth_ax]
+
+    pts = xyz.astype(np.float64)
+    mask = (pts[:, orth_ax] >= a_min) & (pts[:, orth_ax] <= a_max)
+
+    if len(poly) >= 3 and mask.any():
+        px = pts[mask, plane_axes[0]]
+        py = pts[mask, plane_axes[1]]
+        poly_x = poly[:, plane_axes[0]]
+        poly_y = poly[:, plane_axes[1]]
+        inside = np.zeros(len(px), dtype=bool)
+        n_v = len(poly)
+        j = n_v - 1
+        for i in range(n_v):
+            xi, yi = poly_x[i], poly_y[i]
+            xj, yj = poly_x[j], poly_y[j]
+            cond = ((yi > py) != (yj > py)) & (px < (xj - xi) * (py - yi) / ((yj - yi) + 1e-12) + xi)
+            inside ^= cond
+            j = i
+        idx_mask = np.flatnonzero(mask)
+        mask[idx_mask[~inside]] = False
+
+    return xyz[mask], mask
+
+
+def _umeyama_4x4(
+    src: np.ndarray,
+    dst: np.ndarray,
+    with_scale: bool = True,
+    scale_bounds: Tuple[float, float] = (0.8, 1.25),
+) -> np.ndarray:
     """Estimate 4x4 similarity (or rigid) transform mapping src -> dst."""
     mu_s = src.mean(axis=0)
     mu_d = dst.mean(axis=0)
@@ -53,7 +131,7 @@ def _umeyama_4x4(src: np.ndarray, dst: np.ndarray, with_scale: bool = True) -> n
     rot = u @ s_mat @ vt
     if with_scale and var_s > 1e-12:
         scale = float(np.sum(d_vals * np.diag(s_mat)) / var_s)
-        scale = float(np.clip(scale, 0.25, 4.0))
+        scale = float(np.clip(scale, scale_bounds[0], scale_bounds[1]))
     else:
         scale = 1.0
     trans = mu_d - scale * (rot @ mu_s)
@@ -68,22 +146,34 @@ def select_and_align_to_gt(
     gt_xyz: np.ndarray,
     trans_mat: Optional[np.ndarray] = None,
     applied_transform: Optional[np.ndarray] = None,
+    transforms_json: Optional[str | Path] = None,
+    crop_json: Optional[str | Path] = None,
     auto_align: bool = True,
     icp_iters: int = 20,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
-    """Select the best candidate 4x4 alignment (handling _trans.txt & applied_transform conventions)
-    and optionally refine via trimmed Umeyama ICP if overlap with GT bbox is low.
+    """Select the best candidate 4x4 alignment (including Nerfstudio T_ns + _trans.txt)
+    and optionally refine via bounded-scale trimmed ICP without shrinking background rooms.
     """
     candidates: List[Tuple[str, np.ndarray]] = []
     if trans_mat is not None:
         m = _as_4x4(trans_mat)
-        candidates.append(("trans", m))
         try:
             m_inv = np.linalg.inv(m)
         except np.linalg.LinAlgError:
             m_inv = None
+
+        if transforms_json is not None and Path(transforms_json).exists():
+            t_ns_up = compute_nerfstudio_norm_4x4(transforms_json, orient_up=True)
+            t_ns_no = compute_nerfstudio_norm_4x4(transforms_json, orient_up=False)
+            candidates.append(("trans_x_Tns_up", m @ t_ns_up))
+            candidates.append(("trans_x_Tns_noorient", m @ t_ns_no))
+            if m_inv is not None:
+                candidates.append(("inv_trans_x_Tns_up", m_inv @ t_ns_up))
+
+        candidates.append(("trans", m))
         if m_inv is not None:
             candidates.append(("inv_trans", m_inv))
+
         if applied_transform is not None:
             at = _as_4x4(applied_transform)
             try:
@@ -100,14 +190,15 @@ def select_and_align_to_gt(
     candidates.append(("identity", np.eye(4, dtype=np.float64)))
 
     rng = np.random.default_rng(42)
-    p_sub = pred_xyz[rng.choice(len(pred_xyz), min(5000, len(pred_xyz)), replace=False)] if len(pred_xyz) > 0 else pred_xyz
-    g_sub = gt_xyz[rng.choice(len(gt_xyz), min(5000, len(gt_xyz)), replace=False)] if len(gt_xyz) > 0 else gt_xyz
+    p_sub = pred_xyz[rng.choice(len(pred_xyz), min(20_000, len(pred_xyz)), replace=False)] if len(pred_xyz) > 0 else pred_xyz
+    g_sub = gt_xyz[rng.choice(len(gt_xyz), min(10_000, len(gt_xyz)), replace=False)] if len(gt_xyz) > 0 else gt_xyz
 
     if len(p_sub) == 0 or len(g_sub) == 0:
         eye4 = np.eye(4, dtype=np.float64)
         return pred_xyz.astype(np.float32), eye4, {
             "selected_candidate": "identity",
             "candidate_in_box_ratio": 0.0,
+            "candidate_in_region_count": 0,
             "icp_refined": False,
             "final_in_box_ratio": 0.0,
             "matrix_4x4": eye4.tolist(),
@@ -116,54 +207,70 @@ def select_and_align_to_gt(
     bmin = gt_xyz.astype(np.float64).min(axis=0) - 0.15
     bmax = gt_xyz.astype(np.float64).max(axis=0) + 0.15
     gt_tree = cKDTree(g_sub.astype(np.float64))
+    use_poly = (crop_json is not None and Path(crop_json).exists())
 
     best_name, best_mat = candidates[0]
-    best_score = (-1.0, -1e18)
+    best_score = (-1, -1e18)
     best_ratio = 0.0
+    best_in_cnt = 0
+    best_med_cd = 1e9
+
     for name, mat in candidates:
         pts_c = apply_transform_4x4(p_sub, mat).astype(np.float64)
-        in_box = np.all((pts_c >= bmin) & (pts_c <= bmax), axis=1)
-        ratio = float(in_box.mean())
-        dists, _ = gt_tree.query(pts_c[in_box] if in_box.any() else pts_c, k=1)
-        coarse_dist = float(np.median(dists)) if len(dists) > 0 else 1e9
-        score = (round(ratio, 4), -coarse_dist)
+        if use_poly:
+            _, in_reg = crop_with_selection_polygon(pts_c, crop_json)
+        else:
+            in_reg = np.all((pts_c >= bmin) & (pts_c <= bmax), axis=1)
+        in_cnt = int(in_reg.sum())
+        ratio = float(in_cnt / max(len(pts_c), 1))
+        if in_cnt >= 50:
+            pts_in = pts_c[in_reg]
+            d_p2g, _ = gt_tree.query(pts_in, k=1)
+            pred_tree = cKDTree(pts_in)
+            d_g2p, _ = pred_tree.query(g_sub.astype(np.float64), k=1)
+            med_cd = float(np.median(d_p2g) + np.median(d_g2p))
+            score = (1, -med_cd)
+        else:
+            d_p2g, _ = gt_tree.query(pts_c, k=1)
+            med_cd = float(np.median(d_p2g)) if len(d_p2g) > 0 else 1e9
+            score = (0, -med_cd)
         if score > best_score:
             best_score = score
             best_name, best_mat, best_ratio = name, mat.copy(), ratio
+            best_in_cnt, best_med_cd = in_cnt, med_cd
 
     final_mat = best_mat
     icp_refined = False
-    if auto_align and best_ratio < 0.30:
+    if auto_align and not (best_in_cnt >= 200 and best_med_cd < 0.30):
         icp_refined = True
-        # Coarse centroid & robust scale alignment before trimmed ICP
-        pts_cur = apply_transform_4x4(p_sub, final_mat).astype(np.float64)
         g_pts = g_sub.astype(np.float64)
-        p_med = np.median(pts_cur, axis=0)
-        g_med = np.median(g_pts, axis=0)
-        p_rad = float(np.percentile(np.linalg.norm(pts_cur - p_med, axis=1), 80))
-        g_rad = float(np.percentile(np.linalg.norm(g_pts - g_med, axis=1), 80))
-        s_init = float(np.clip(g_rad / max(p_rad, 1e-6), 0.1, 10.0)) if (p_rad > 1e-6 and abs(np.log(max(g_rad, 1e-6) / p_rad)) > 0.35) else 1.0
-        t_init = np.eye(4, dtype=np.float64)
-        t_init[:3, :3] = np.eye(3) * s_init
-        t_init[:3, 3] = g_med - s_init * p_med
-        final_mat = t_init @ final_mat
-
+        # Only refine on points near GT region (+0.5 m margin) if enough exist, preventing room-shrinking
+        bmin_wide = gt_xyz.astype(np.float64).min(axis=0) - 0.50
+        bmax_wide = gt_xyz.astype(np.float64).max(axis=0) + 0.50
         for _ in range(max(1, icp_iters)):
             pts_cur = apply_transform_4x4(p_sub, final_mat).astype(np.float64)
-            dists, nn_idx = gt_tree.query(pts_cur, k=1)
+            near = np.all((pts_cur >= bmin_wide) & (pts_cur <= bmax_wide), axis=1)
+            pts_fit = pts_cur[near] if int(near.sum()) >= 100 else pts_cur
+            dists, nn_idx = gt_tree.query(pts_fit, k=1)
             cutoff = np.percentile(dists, 70.0)
             keep = dists <= cutoff
-            if keep.sum() < 16:
+            if int(keep.sum()) < 16:
                 break
-            step_t = _umeyama_4x4(pts_cur[keep], g_pts[nn_idx[keep]], with_scale=True)
+            step_t = _umeyama_4x4(pts_fit[keep], g_pts[nn_idx[keep]], with_scale=True, scale_bounds=(0.8, 1.25))
             final_mat = step_t @ final_mat
 
     aligned_xyz = apply_transform_4x4(pred_xyz, final_mat)
     chk = apply_transform_4x4(p_sub, final_mat).astype(np.float64)
-    final_ratio = float(np.all((chk >= bmin) & (chk <= bmax), axis=1).mean())
+    if use_poly:
+        _, chk_reg = crop_with_selection_polygon(chk, crop_json)
+    else:
+        chk_reg = np.all((chk >= bmin) & (chk <= bmax), axis=1)
+    final_ratio = float(chk_reg.mean())
     info: Dict[str, object] = {
         "selected_candidate": best_name,
         "candidate_in_box_ratio": best_ratio,
+        "candidate_in_region_count": best_in_cnt,
+        "candidate_med_sum_m": best_med_cd,
         "icp_refined": icp_refined,
         "final_in_box_ratio": final_ratio,
         "matrix_4x4": final_mat.tolist(),

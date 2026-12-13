@@ -129,3 +129,19 @@ def scale_anisotropy_loss(log_scales: torch.Tensor, max_ratio: float = 10.0) -> 
     s_min = scales.min(dim=-1).values.clamp_min(1e-6)
     ratio = s_max / s_min
     return F.relu(ratio - max_ratio).mean()
+
+
+def botanical_flatness_loss(
+    log_scales: torch.Tensor,
+    min_scale_weight: float = 1.0,
+    max_ratio: float = 16.0,
+) -> torch.Tensor:
+    """GaussianPlant/PGSR-inspired leaf-disk flattening + relaxed thin-stem spike cap."""
+    scales = torch.exp(log_scales)
+    s_sorted, _ = torch.sort(scales, dim=-1)
+    s_min = s_sorted[:, 0]
+    s_mid = s_sorted[:, 1].clamp_min(1e-6)
+    s_max = s_sorted[:, 2]
+    flat_loss = (s_min / s_mid).mean()
+    spike_loss = F.relu((s_max / s_mid) - max_ratio).mean()
+    return min_scale_weight * flat_loss + 0.1 * spike_loss
