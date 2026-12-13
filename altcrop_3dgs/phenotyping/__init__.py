@@ -5,6 +5,7 @@ from .traits import (
     evaluate_geometry_against_gt,
     evaluate_uav3dcrop_plots,
     load_transform_4x4,
+    select_and_align_to_gt,
 )
 
 __all__ = [
@@ -13,6 +14,7 @@ __all__ = [
     "statistical_outlier_removal",
     "apply_transform_4x4",
     "load_transform_4x4",
+    "select_and_align_to_gt",
     "compute_plant_traits_cm",
     "evaluate_geometry_against_gt",
     "evaluate_uav3dcrop_plots",

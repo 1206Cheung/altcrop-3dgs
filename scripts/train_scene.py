@@ -26,6 +26,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--prune-step", type=int, default=10500)
     p.add_argument("--prune-ratio", type=float, default=0.15)
     p.add_argument("--stop-densify-step", type=int, default=10000)
+    p.add_argument("--log-every", type=int, default=250)
+    p.add_argument("--val-every", type=int, default=1000)
+    p.add_argument("--no-save-checkpoint", action="store_true")
     return p.parse_args()
 
 
@@ -49,6 +52,9 @@ def main() -> None:
         prune_step=a.prune_step,
         prune_ratio=a.prune_ratio,
         stop_densify_step=a.stop_densify_step,
+        log_every=a.log_every,
+        val_every=a.val_every,
+        save_checkpoint=not a.no_save_checkpoint,
     )
     train_and_evaluate(cfg)
 

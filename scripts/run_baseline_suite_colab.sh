@@ -74,6 +74,7 @@ run_one_plantnerf() {
             --pred-ply "$local_run/point_cloud_metric.ply" \
             --gt-ply "$gt_ply" \
             --trans-txt "$trans_txt" \
+            --transforms-json "$img_dir/transforms.json" \
             --unit-to-cm 100.0 \
             --out-json "$local_run/lidar_eval.json"
     fi

@@ -27,6 +27,150 @@ def apply_transform_4x4(xyz: np.ndarray, mat: np.ndarray) -> np.ndarray:
     return out.astype(np.float32)
 
 
+def _as_4x4(mat: np.ndarray) -> np.ndarray:
+    m = np.asarray(mat, dtype=np.float64)
+    if m.shape == (4, 4):
+        return m
+    if m.shape == (3, 4):
+        out = np.eye(4, dtype=np.float64)
+        out[:3, :] = m
+        return out
+    raise ValueError(f"Expected 3x4 or 4x4 matrix, got {m.shape}")
+
+
+def _umeyama_4x4(src: np.ndarray, dst: np.ndarray, with_scale: bool = True) -> np.ndarray:
+    """Estimate 4x4 similarity (or rigid) transform mapping src -> dst."""
+    mu_s = src.mean(axis=0)
+    mu_d = dst.mean(axis=0)
+    sc = src - mu_s
+    dc = dst - mu_d
+    var_s = float(np.mean(np.sum(sc ** 2, axis=1)))
+    cov = (dc.T @ sc) / max(len(src), 1)
+    u, d_vals, vt = np.linalg.svd(cov)
+    s_mat = np.eye(3, dtype=np.float64)
+    if np.linalg.det(u @ vt) < 0.0:
+        s_mat[2, 2] = -1.0
+    rot = u @ s_mat @ vt
+    if with_scale and var_s > 1e-12:
+        scale = float(np.sum(d_vals * np.diag(s_mat)) / var_s)
+        scale = float(np.clip(scale, 0.25, 4.0))
+    else:
+        scale = 1.0
+    trans = mu_d - scale * (rot @ mu_s)
+    out = np.eye(4, dtype=np.float64)
+    out[:3, :3] = scale * rot
+    out[:3, 3] = trans
+    return out
+
+
+def select_and_align_to_gt(
+    pred_xyz: np.ndarray,
+    gt_xyz: np.ndarray,
+    trans_mat: Optional[np.ndarray] = None,
+    applied_transform: Optional[np.ndarray] = None,
+    auto_align: bool = True,
+    icp_iters: int = 20,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
+    """Select the best candidate 4x4 alignment (handling _trans.txt & applied_transform conventions)
+    and optionally refine via trimmed Umeyama ICP if overlap with GT bbox is low.
+    """
+    candidates: List[Tuple[str, np.ndarray]] = []
+    if trans_mat is not None:
+        m = _as_4x4(trans_mat)
+        candidates.append(("trans", m))
+        try:
+            m_inv = np.linalg.inv(m)
+        except np.linalg.LinAlgError:
+            m_inv = None
+        if m_inv is not None:
+            candidates.append(("inv_trans", m_inv))
+        if applied_transform is not None:
+            at = _as_4x4(applied_transform)
+            try:
+                at_inv = np.linalg.inv(at)
+            except np.linalg.LinAlgError:
+                at_inv = None
+            if at_inv is not None:
+                candidates.append(("trans_x_inv_AT", m @ at_inv))
+                if m_inv is not None:
+                    candidates.append(("inv_trans_x_inv_AT", m_inv @ at_inv))
+            candidates.append(("trans_x_AT", m @ at))
+            if m_inv is not None:
+                candidates.append(("inv_trans_x_AT", m_inv @ at))
+    candidates.append(("identity", np.eye(4, dtype=np.float64)))
+
+    rng = np.random.default_rng(42)
+    p_sub = pred_xyz[rng.choice(len(pred_xyz), min(5000, len(pred_xyz)), replace=False)] if len(pred_xyz) > 0 else pred_xyz
+    g_sub = gt_xyz[rng.choice(len(gt_xyz), min(5000, len(gt_xyz)), replace=False)] if len(gt_xyz) > 0 else gt_xyz
+
+    if len(p_sub) == 0 or len(g_sub) == 0:
+        eye4 = np.eye(4, dtype=np.float64)
+        return pred_xyz.astype(np.float32), eye4, {
+            "selected_candidate": "identity",
+            "candidate_in_box_ratio": 0.0,
+            "icp_refined": False,
+            "final_in_box_ratio": 0.0,
+            "matrix_4x4": eye4.tolist(),
+        }
+
+    bmin = gt_xyz.astype(np.float64).min(axis=0) - 0.15
+    bmax = gt_xyz.astype(np.float64).max(axis=0) + 0.15
+    gt_tree = cKDTree(g_sub.astype(np.float64))
+
+    best_name, best_mat = candidates[0]
+    best_score = (-1.0, -1e18)
+    best_ratio = 0.0
+    for name, mat in candidates:
+        pts_c = apply_transform_4x4(p_sub, mat).astype(np.float64)
+        in_box = np.all((pts_c >= bmin) & (pts_c <= bmax), axis=1)
+        ratio = float(in_box.mean())
+        dists, _ = gt_tree.query(pts_c[in_box] if in_box.any() else pts_c, k=1)
+        coarse_dist = float(np.median(dists)) if len(dists) > 0 else 1e9
+        score = (round(ratio, 4), -coarse_dist)
+        if score > best_score:
+            best_score = score
+            best_name, best_mat, best_ratio = name, mat.copy(), ratio
+
+    final_mat = best_mat
+    icp_refined = False
+    if auto_align and best_ratio < 0.30:
+        icp_refined = True
+        # Coarse centroid & robust scale alignment before trimmed ICP
+        pts_cur = apply_transform_4x4(p_sub, final_mat).astype(np.float64)
+        g_pts = g_sub.astype(np.float64)
+        p_med = np.median(pts_cur, axis=0)
+        g_med = np.median(g_pts, axis=0)
+        p_rad = float(np.percentile(np.linalg.norm(pts_cur - p_med, axis=1), 80))
+        g_rad = float(np.percentile(np.linalg.norm(g_pts - g_med, axis=1), 80))
+        s_init = float(np.clip(g_rad / max(p_rad, 1e-6), 0.1, 10.0)) if (p_rad > 1e-6 and abs(np.log(max(g_rad, 1e-6) / p_rad)) > 0.35) else 1.0
+        t_init = np.eye(4, dtype=np.float64)
+        t_init[:3, :3] = np.eye(3) * s_init
+        t_init[:3, 3] = g_med - s_init * p_med
+        final_mat = t_init @ final_mat
+
+        for _ in range(max(1, icp_iters)):
+            pts_cur = apply_transform_4x4(p_sub, final_mat).astype(np.float64)
+            dists, nn_idx = gt_tree.query(pts_cur, k=1)
+            cutoff = np.percentile(dists, 70.0)
+            keep = dists <= cutoff
+            if keep.sum() < 16:
+                break
+            step_t = _umeyama_4x4(pts_cur[keep], g_pts[nn_idx[keep]], with_scale=True)
+            final_mat = step_t @ final_mat
+
+    aligned_xyz = apply_transform_4x4(pred_xyz, final_mat)
+    chk = apply_transform_4x4(p_sub, final_mat).astype(np.float64)
+    final_ratio = float(np.all((chk >= bmin) & (chk <= bmax), axis=1).mean())
+    info: Dict[str, object] = {
+        "selected_candidate": best_name,
+        "candidate_in_box_ratio": best_ratio,
+        "icp_refined": icp_refined,
+        "final_in_box_ratio": final_ratio,
+        "matrix_4x4": final_mat.tolist(),
+    }
+    return aligned_xyz, final_mat, info
+
+
 def evaluate_geometry_against_gt(
     pred_xyz: np.ndarray,
     gt_xyz: np.ndarray,

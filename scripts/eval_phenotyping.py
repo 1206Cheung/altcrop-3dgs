@@ -14,6 +14,7 @@ from altcrop_3dgs.phenotyping.traits import (
     evaluate_geometry_against_gt,
     evaluate_uav3dcrop_plots,
     load_transform_4x4,
+    select_and_align_to_gt,
 )
 
 
@@ -25,7 +26,9 @@ def parse_args() -> argparse.Namespace:
     # LiDAR / GaussianPlant GT args
     p.add_argument("--gt-ply", default=None, help="Ground-truth LiDAR or branch/leaf .ply")
     p.add_argument("--trans-txt", default=None, help="Optional 4x4 alignment matrix (e.g. Plant-NeRFs *_trans.txt)")
+    p.add_argument("--transforms-json", default=None, help="Optional transforms.json to read applied_transform")
     p.add_argument("--invert-trans", action="store_true", help="Invert 4x4 alignment matrix before applying to pred")
+    p.add_argument("--no-auto-align", action="store_true", help="Disable automatic orientation selection & ICP fallback")
     p.add_argument("--unit-to-cm", type=float, default=100.0, help="Coordinate unit to cm multiplier (100 for meters)")
     p.add_argument("--up-axis", type=int, default=2, choices=[0, 1, 2])
     # UAV3DCrop args
@@ -45,11 +48,28 @@ def main() -> None:
         gt_xyz, _ = load_ply_xyz_rgb(a.gt_ply)
         import numpy as np
 
+        align_info = None
         if a.trans_txt:
             mat = load_transform_4x4(a.trans_txt)
-            if a.invert_trans:
-                mat = np.linalg.inv(mat)
-            pred_aligned = apply_transform_4x4(pred_xyz, mat)
+            if a.invert_trans and a.no_auto_align:
+                pred_aligned = apply_transform_4x4(pred_xyz, np.linalg.inv(mat))
+                align_info = {"selected_candidate": "manual_inv_trans", "icp_refined": False}
+            elif a.no_auto_align:
+                pred_aligned = apply_transform_4x4(pred_xyz, mat)
+                align_info = {"selected_candidate": "manual_trans", "icp_refined": False}
+            else:
+                applied_t = None
+                if a.transforms_json and Path(a.transforms_json).exists():
+                    meta = json.loads(Path(a.transforms_json).read_text(encoding="utf-8"))
+                    if meta.get("applied_transform") is not None:
+                        applied_t = np.asarray(meta["applied_transform"], dtype=np.float64)
+                pred_aligned, _, align_info = select_and_align_to_gt(
+                    pred_xyz,
+                    gt_xyz,
+                    trans_mat=mat,
+                    applied_transform=applied_t,
+                    auto_align=True,
+                )
         else:
             pred_aligned = pred_xyz
 
@@ -72,6 +92,7 @@ def main() -> None:
             "mode": "lidar",
             "pred_ply": a.pred_ply,
             "gt_ply": a.gt_ply,
+            "alignment": align_info,
             "geometry": geo,
             "gt_traits_cm": gt_traits,
             "pred_traits_cm": pred_traits,

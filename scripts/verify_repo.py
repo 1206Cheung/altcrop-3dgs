@@ -23,10 +23,13 @@ from altcrop_3dgs.geometry.losses import (
 from altcrop_3dgs.geometry.pruning import compute_optical_importance, prune_low_importance_gaussians
 from altcrop_3dgs.phenotyping.extract import extract_metric_point_cloud, save_ply_xyz_rgb
 from altcrop_3dgs.phenotyping.traits import (
+    apply_transform_4x4,
     compute_plant_traits_cm,
     evaluate_geometry_against_gt,
     evaluate_uav3dcrop_plots,
+    select_and_align_to_gt,
 )
+from altcrop_3dgs.trainer import _apply_colormap_turbo_approx, _save_visual_assets
 
 
 def test_losses_and_pruning():
@@ -143,7 +146,55 @@ def test_dataset_and_phenotyping():
         assert ds_at.frames[0].depth_path is not None and ds_at.frames[0].depth_path.endswith("1000_depth.tif")
         assert np.allclose(ds_at.init_xyz[0], [2.0, 1.0, -3.0], atol=1e-5)
 
-        print(f"[PASS] dataset & phenotyping (height={traits['plant_height_cm']:.1f}cm, uav_mae={uav_res['mae_cm']:.2f}cm)")
+        # Test automatic LiDAR alignment (recovers inverted _trans.txt & applied_transform)
+        at_4x4 = np.array(
+            [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        gt_to_colmap = np.array(
+            [[0.8, -0.6, 0.0, 1.2], [0.6, 0.8, 0.0, -0.7], [0.0, 0.0, 1.0, 2.5], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        # Suppose gt_xyz -> pred_xyz is (at_4x4 @ gt_to_colmap), while _trans.txt is inv(gt_to_colmap)
+        pred_shifted = apply_transform_4x4(gt_xyz, at_4x4 @ gt_to_colmap)
+        trans_mat = np.linalg.inv(gt_to_colmap)
+        aligned_xyz, _, align_info = select_and_align_to_gt(
+            pred_shifted, gt_xyz, trans_mat=trans_mat, applied_transform=at_4x4, auto_align=True
+        )
+        geo_aligned = evaluate_geometry_against_gt(aligned_xyz, gt_xyz, unit_to_cm=100.0)
+        assert align_info["final_in_box_ratio"] > 0.95 and geo_aligned["chamfer_mean_cm"] < 1.0
+
+        # Test visual asset exporter (gt, pred, error, depth, depth_vis, normal_vis, 2dgs_normal_vis)
+        vis_dir = root / "visual_assets"
+        cm = _apply_colormap_turbo_approx(np.linspace(0, 1, 64 * 64, dtype=np.float32).reshape(64, 64))
+        assert cm.shape == (64, 64, 3) and cm.dtype == np.uint8
+        _save_visual_assets(
+            vis_dir=vis_dir,
+            prefix="000_test",
+            gt_rgb=torch.rand(64, 64, 3),
+            pred_rgb=torch.rand(64, 64, 3),
+            depth_norm=torch.ones(64, 64) * 2.0,
+            alpha=torch.ones(64, 64),
+            fx=100.0,
+            fy=100.0,
+            scene_scale=2.5,
+            r_norm=torch.rand(64, 64, 3),
+        )
+        for fn in [
+            "000_test_gt.png",
+            "000_test_pred.png",
+            "000_test_error.png",
+            "000_test_depth.npy",
+            "000_test_depth_vis.png",
+            "000_test_normal_vis.png",
+            "000_test_2dgs_normal_vis.png",
+        ]:
+            assert (vis_dir / fn).exists(), f"Missing visual asset: {fn}"
+
+        print(
+            f"[PASS] dataset & phenotyping (height={traits['plant_height_cm']:.1f}cm, "
+            f"uav_mae={uav_res['mae_cm']:.2f}cm, align={align_info['selected_candidate']})"
+        )
 
 
 def test_optional_cuda_gsplat():
