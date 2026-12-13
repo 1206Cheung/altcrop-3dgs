@@ -587,8 +587,9 @@ class MultiViewCropDataset:
             else:
                 with Image.open(fr.depth_path) as dp:
                     d = np.asarray(dp, dtype=np.float32)
-                    if d.max() > 100.0:
-                        d = d / 1000.0  # mm -> meters
+            d = np.nan_to_num(d, nan=0.0, posinf=0.0, neginf=0.0)
+            if d.size > 0 and d.max() > 100.0:
+                d = d / 1000.0  # mm -> meters
             if d.shape[:2] != (fr.height, fr.width) and cv2 is not None:
                 d = cv2.resize(d, (fr.width, fr.height), interpolation=cv2.INTER_NEAREST)
             # Convert metric depth to normalized scene units

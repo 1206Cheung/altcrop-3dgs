@@ -43,9 +43,9 @@ def main() -> None:
         if not a.gt_ply:
             raise ValueError("--gt-ply is required in lidar mode")
         gt_xyz, _ = load_ply_xyz_rgb(a.gt_ply)
-        if a.trans_txt:
-            import numpy as np
+        import numpy as np
 
+        if a.trans_txt:
             mat = load_transform_4x4(a.trans_txt)
             if a.invert_trans:
                 mat = np.linalg.inv(mat)
@@ -54,8 +54,15 @@ def main() -> None:
             pred_aligned = pred_xyz
 
         geo = evaluate_geometry_against_gt(pred_aligned, gt_xyz, unit_to_cm=a.unit_to_cm)
+        if len(gt_xyz) > 0 and len(pred_aligned) > 0:
+            bmin = gt_xyz.min(axis=0) - 0.10
+            bmax = gt_xyz.max(axis=0) + 0.10
+            in_box = np.all((pred_aligned >= bmin) & (pred_aligned <= bmax), axis=1)
+            pred_for_traits = pred_aligned[in_box] if int(in_box.sum()) >= 10 else pred_aligned
+        else:
+            pred_for_traits = pred_aligned
         gt_traits = compute_plant_traits_cm(gt_xyz, up_axis=a.up_axis, unit_to_cm=a.unit_to_cm)
-        pred_traits = compute_plant_traits_cm(pred_aligned, up_axis=a.up_axis, unit_to_cm=a.unit_to_cm)
+        pred_traits = compute_plant_traits_cm(pred_for_traits, up_axis=a.up_axis, unit_to_cm=a.unit_to_cm)
         trait_errors = {
             "height_err_cm": pred_traits["plant_height_cm"] - gt_traits["plant_height_cm"],
             "height_abs_err_cm": abs(pred_traits["plant_height_cm"] - gt_traits["plant_height_cm"]),

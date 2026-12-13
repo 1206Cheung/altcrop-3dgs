@@ -18,6 +18,18 @@ SEED="${SEED:-42}"
 SUITE="${SUITE:-plantnerfs}"  # plantnerfs | gaussianplant | all
 
 mkdir -p "$LOCAL_OUT" "$SYNC_DIR"
+export TORCH_EXTENSIONS_DIR="${TORCH_EXTENSIONS_DIR:-/content/torch_extensions}"
+mkdir -p "$TORCH_EXTENSIONS_DIR"
+if [ -z "$(ls -A "$TORCH_EXTENSIONS_DIR" 2>/dev/null)" ] && command -v nvidia-smi >/dev/null 2>&1; then
+    GPU_CAP="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d '[:space:]')"
+    PY_TAG="$(python -c 'import sys; print(f"py{sys.version_info.major}{sys.version_info.minor}")')"
+    TORCH_TAG="$(python -c 'import torch; print(torch.__version__.replace("+","_"))')"
+    EXT_TAR="$(dirname "$SYNC_DIR")/torch_extensions/sm_${GPU_CAP//./}_${PY_TAG}_${TORCH_TAG}/gsplat_ext.tar"
+    if [ -f "$EXT_TAR" ]; then
+        echo "[CACHE] Restoring gsplat torch_extensions from $EXT_TAR..."
+        tar -xf "$EXT_TAR" -C "$TORCH_EXTENSIONS_DIR"
+    fi
+fi
 
 run_one_plantnerf() {
     local scene="$1"

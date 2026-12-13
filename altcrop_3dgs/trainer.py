@@ -318,7 +318,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                 loss = loss + ramp * cfg.lambda_scale_aniso * scale_anisotropy_loss(params["scales"])
             if gt_depth_np is not None and cfg.lambda_depth_sup > 0:
                 gt_d = torch.from_numpy(gt_depth_np).to(device)
-                valid = (gt_d > 1e-4) & (alpha.detach() > 0.5)
+                valid = torch.isfinite(gt_d) & (gt_d > 1e-4) & (gt_d < 1e4) & (alpha.detach() > 0.5)
                 if valid.any():
                     loss = loss + ramp * cfg.lambda_depth_sup * F.l1_loss(depth[valid], gt_d[valid])
             if cfg.mode == "2dgs" and r_norm is not None and s_norm is not None:
