@@ -24,11 +24,17 @@ from altcrop_3dgs.geometry.losses import (
     opacity_entropy_loss,
     scale_anisotropy_loss,
     ssim_loss,
+    transient_robust_weights,
 )
 from altcrop_3dgs.geometry.mv_consistency import build_neighbor_table, multiview_depth_consistency_loss
 from altcrop_3dgs.geometry.pruning import compute_optical_importance, prune_low_importance_gaussians
 from altcrop_3dgs.geometry.tsdf_band import DynamicTSDFBand
-from altcrop_3dgs.phenotyping.extract import extract_metric_point_cloud, save_ply_xyz_rgb
+from altcrop_3dgs.phenotyping.extract import (
+    extract_fused_surface_point_cloud,
+    extract_metric_point_cloud,
+    save_ply_xyz_rgb,
+)
+from altcrop_3dgs.phenotyping.mask_lifting import compute_exg_vegetation_mask, lift_2d_masks_to_3d
 from altcrop_3dgs.phenotyping.traits import compute_plant_traits_cm
 
 
@@ -36,7 +42,7 @@ from altcrop_3dgs.phenotyping.traits import compute_plant_traits_cm
 class TrainConfig:
     scene_dir: str
     output_dir: str
-    method: str = "cropgs"  # 'baseline', 'cropgs', or 'cropgs_v2'
+    method: str = "cropgs"  # 'baseline', 'cropgs', 'cropgs_v2', or 'cropgs_v3'
     mode: str = "3dgs"  # '3dgs' or '2dgs'
     steps: int = 15_000
     downscale: int = 1
@@ -45,6 +51,10 @@ class TrainConfig:
     sh_degree: int = 3
     undistort: bool = False
     depth_dir: Optional[str] = None
+    init_ply: Optional[str] = None
+    merge_init_ply: bool = False
+    mask_dir: Optional[str] = None
+    auto_veg_mask: bool = False
     # Photometric weights
     lambda_ssim: float = 0.2
     # CropGS geometric regularization weights (disabled automatically when method == 'baseline')
@@ -56,24 +66,33 @@ class TrainConfig:
     lambda_depth_sup: float = 0.05  # Used only when ground-truth/prior depth maps exist
     lambda_2dgs_normal: float = 0.05
     lambda_2dgs_distort: float = 0.01
-    # CropGS-V2 hybrid implicit-explicit & multi-view consistency modules
+    # CropGS-V2/V3 hybrid implicit-explicit, exposure & multi-view consistency modules
     use_exposure_affine: bool = True
-    lambda_exposure_reg: float = 0.01
+    exposure_warmup_steps: int = 3000
+    lambda_exposure_reg: float = 0.05
     use_tsdf_band: bool = True
     tsdf_resolution: int = 128
+    tsdf_resolution_v3: int = 160
     tsdf_update_steps: Tuple[int, ...] = (4000, 6500, 9000, 11500)
     lambda_tsdf_band: float = 0.05
     use_mv_geo: bool = True
     mv_every: int = 2
     lambda_mv_geo: float = 0.05
     grow_grad2d_v2: float = 0.0005
+    grow_grad2d_v3: float = 0.00065
     lambda_flatness_v2: float = 0.002
-    # Optical-importance pruning (controls floaters & guarantees <200ms render latency)
+    use_transient_robust: bool = True
+    max_abs_scale_v3: float = 0.08
+    # Optical-importance / TrimGS contribution pruning (controls floaters & guarantees <200ms render latency)
     prune_step: int = 10_500
     prune_ratio: float = 0.15
+    prune_ratio_v3: float = 0.25
     min_vis_views: int = 2
     stop_densify_step: int = 10_000
     # Export & evaluation
+    extract_fused_surface: bool = True
+    fused_surface_views: int = 36
+    fused_voxel_mm: float = 3.0
     save_renders: int = 6
     export_min_opacity: float = 0.25
     log_every: int = 250
@@ -313,6 +332,9 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
         eval_every=cfg.eval_every,
         undistort=cfg.undistort,
         depth_dir=cfg.depth_dir,
+        init_ply=cfg.init_ply,
+        merge_init_ply=cfg.merge_init_ply,
+        mask_dir=cfg.mask_dir,
     )
     print(
         f"[Dataset] {cfg.scene_dir} | frames={len(dataset.frames)} "
@@ -330,10 +352,12 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
 
     is_v1 = (cfg.method == "cropgs")
     is_v2 = (cfg.method == "cropgs_v2")
-    is_cropgs = is_v1 or is_v2
+    is_v3 = (cfg.method == "cropgs_v3")
+    is_v2_plus = (is_v2 or is_v3)
+    is_cropgs = (is_v1 or is_v2_plus)
     use_2dgs = (cfg.mode == "2dgs" and hasattr(gsplat, "rasterization_2dgs"))
     use_absgrad = (is_cropgs and not use_2dgs)
-    grow_grad2d = (cfg.grow_grad2d_v2 if is_v2 else 0.0008) if use_absgrad else 0.0002
+    grow_grad2d = (cfg.grow_grad2d_v3 if is_v3 else (cfg.grow_grad2d_v2 if is_v2 else 0.0008)) if use_absgrad else 0.0002
     strategy = gsplat.DefaultStrategy(
         refine_start_iter=500,
         refine_stop_iter=cfg.stop_densify_step,
@@ -346,26 +370,29 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
     strategy.check_sanity(params, optimizers)
     strategy_state = strategy.initialize_state(scene_scale=dataset.scene_extent)
 
-    # CropGS-V2 auxiliary modules (separate from strategy params/optimizers)
+    # CropGS-V2/V3 auxiliary modules (separate from strategy params/optimizers)
     exp_A = exp_b = exp_opt = None
-    if is_v2 and cfg.use_exposure_affine:
+    if is_v2_plus and cfg.use_exposure_affine:
         n_fr = len(dataset.frames)
         exp_A = torch.nn.Parameter(torch.zeros((n_fr, 3, 3), dtype=torch.float32, device=device))
         exp_b = torch.nn.Parameter(torch.zeros((n_fr, 3), dtype=torch.float32, device=device))
         exp_opt = torch.optim.Adam([exp_A, exp_b], lr=1e-3, eps=1e-15)
 
-    tsdf_band = DynamicTSDFBand(resolution=cfg.tsdf_resolution, trunc_voxels=4.0, device=device) if (is_v2 and cfg.use_tsdf_band) else None
-    neighbor_table = build_neighbor_table(dataset.frames, dataset.train_indices, k_neighbors=4) if (is_v2 and cfg.use_mv_geo) else {}
+    tsdf_res = cfg.tsdf_resolution_v3 if (is_v3 and cfg.tsdf_resolution == 128) else cfg.tsdf_resolution
+    tsdf_band = DynamicTSDFBand(resolution=tsdf_res, trunc_voxels=4.0, device=device) if (is_v2_plus and cfg.use_tsdf_band) else None
+    neighbor_table = build_neighbor_table(dataset.frames, dataset.train_indices, k_neighbors=4) if (is_v2_plus and cfg.use_mv_geo) else {}
 
-    # Track multi-view visibility statistics for optical-importance pruning
+    # Track multi-view visibility & TrimGS gradient-contribution statistics
     accum_vis_weight = torch.zeros(len(params["means"]), dtype=torch.float32, device=device)
     vis_count = torch.zeros(len(params["means"]), dtype=torch.float32, device=device)
+    accum_grad_contrib = torch.zeros(len(params["means"]), dtype=torch.float32, device=device)
     vis_start = cfg.stop_densify_step if cfg.prune_step > cfg.stop_densify_step else max(cfg.prune_step - 500, 1)
 
     torch.cuda.reset_peak_memory_stats(device)
     t_start = time.time()
     rng = np.random.default_rng(cfg.seed)
     train_ids = dataset.train_indices
+    train_ids_t = torch.tensor(train_ids, dtype=torch.long, device=device)
     eval_ids = dataset.test_indices if dataset.test_indices else dataset.train_indices[:8]
     if cfg.val_num_views > 0 and len(eval_ids) > cfg.val_num_views:
         val_pick = np.linspace(0, len(eval_ids) - 1, cfg.val_num_views, dtype=int)
@@ -426,8 +453,10 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                         a_list.append(ta)
                         k_list.append(tK)
                         w2c_list.append(tw2c)
-                    tsdf_band.update_from_views(d_list, a_list, k_list, w2c_list, params["means"])
-                print(f"[Step {step}] DynamicTSDFBand updated (voxel_size={tsdf_band.voxel_size:.4f})", flush=True)
+                    tsdf_band.update_from_views(
+                        d_list, a_list, k_list, w2c_list, params["means"], use_camera_roi=is_v3
+                    )
+                print(f"[Step {step}] DynamicTSDFBand updated (res={tsdf_res}, voxel_size={tsdf_band.voxel_size:.4f})", flush=True)
 
             idx = int(rng.choice(train_ids))
             fr = dataset.frames[idx]
@@ -453,17 +482,21 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             if densifying:
                 strategy.step_pre_backward(params=params, optimizers=optimizers, state=strategy_state, step=step, info=meta)
 
-            # Optional per-view exposure affine correction (CropGS-V2)
+            # Zero-mean exposure affine correction with warmup (prevents canonical radiance drift)
             v_exp_reg = 0.0
             rgb_photo = rgb
             loss_exp = None
-            if exp_A is not None and exp_b is not None:
-                mat_exp = torch.eye(3, device=device, dtype=torch.float32) + exp_A[idx]
-                rgb_photo = (rgb @ mat_exp.T + exp_b[idx]).clamp(0.0, 1.0)
-                loss_exp = cfg.lambda_exposure_reg * (exp_A[idx].pow(2).mean() + exp_b[idx].pow(2).mean())
+            if exp_A is not None and exp_b is not None and step >= cfg.exposure_warmup_steps:
+                mean_A = exp_A.index_select(0, train_ids_t).mean(dim=0)
+                mean_b = exp_b.index_select(0, train_ids_t).mean(dim=0)
+                eff_A = exp_A[idx] - mean_A
+                eff_b = exp_b[idx] - mean_b
+                mat_exp = torch.eye(3, device=device, dtype=torch.float32) + eff_A
+                rgb_photo = (rgb @ mat_exp.T + eff_b).clamp(0.0, 1.0)
+                loss_exp = cfg.lambda_exposure_reg * (eff_A.pow(2).mean() + eff_b.pow(2).mean())
                 v_exp_reg = float(loss_exp.item())
 
-            # Photometric loss (foreground masked if masks exist)
+            # Photometric loss (foreground masked or MVGSR transient-robust weighted)
             v_mask = 0.0
             if mask_np is not None:
                 mask_t = torch.from_numpy(mask_np).to(device)
@@ -475,7 +508,12 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                 v_mask = float(loss_mask.item())
                 loss = (1.0 - cfg.lambda_ssim) * loss_l1 + cfg.lambda_ssim * loss_ssim + 0.1 * loss_mask
             else:
-                loss_l1 = F.l1_loss(rgb_photo, gt_rgb)
+                if is_v3 and cfg.use_transient_robust and step >= 4000:
+                    w_rob = transient_robust_weights(rgb_photo, gt_rgb)
+                    l1_map = (rgb_photo - gt_rgb).abs().mean(dim=-1)
+                    loss_l1 = (l1_map * w_rob).sum() / (w_rob.sum() + 1e-6)
+                else:
+                    loss_l1 = F.l1_loss(rgb_photo, gt_rgb)
                 loss_ssim = ssim_loss(rgb_photo, gt_rgb)
                 loss = (1.0 - cfg.lambda_ssim) * loss_l1 + cfg.lambda_ssim * loss_ssim
 
@@ -497,9 +535,9 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             # CropGS geometric & occlusion-aware regularizers
             if is_cropgs and step >= cfg.geo_warmup_steps:
                 ramp = min(1.0, (step - cfg.geo_warmup_steps) / 1000.0)
-                monge_w = (cfg.lambda_monge_normal * 0.3) if is_v2 else cfg.lambda_monge_normal
-                ds_w = (cfg.lambda_depth_smooth * 0.25) if is_v2 else cfg.lambda_depth_smooth
-                eb = 14.0 if is_v2 else 8.0
+                monge_w = (cfg.lambda_monge_normal * 0.3) if is_v2_plus else cfg.lambda_monge_normal
+                ds_w = (cfg.lambda_depth_smooth * 0.25) if is_v2_plus else cfg.lambda_depth_smooth
+                eb = 14.0 if is_v2_plus else 8.0
                 if monge_w > 0:
                     l_monge = monge_normal_consistency_loss(
                         depth, gt_rgb, fx=float(fr.K[0, 0]), fy=float(fr.K[1, 1]), alpha=alpha, edge_beta=eb
@@ -514,8 +552,9 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                     l_ent = opacity_entropy_loss(torch.sigmoid(params["opacities"]))
                     v_ent = float(l_ent.item())
                     loss = loss + ramp * cfg.lambda_opacity_entropy * l_ent
-                if is_v2 and cfg.lambda_flatness_v2 > 0:
-                    l_aniso = botanical_flatness_loss(params["scales"])
+                if is_v2_plus and cfg.lambda_flatness_v2 > 0:
+                    max_s = (cfg.max_abs_scale_v3 * dataset.scene_extent) if is_v3 else None
+                    l_aniso = botanical_flatness_loss(params["scales"], max_abs_scale=max_s)
                     v_aniso = float(l_aniso.item())
                     loss = loss + ramp * cfg.lambda_flatness_v2 * l_aniso
                 elif is_v1 and cfg.lambda_scale_aniso > 0:
@@ -539,15 +578,15 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                     v_2d_d = float(l_2d_d.item())
                     loss = loss + ramp * cfg.lambda_2dgs_distort * l_2d_d
 
-                # CropGS-V2: Dynamic TSDF narrow-band constraint
+                # CropGS-V2/V3: Dynamic TSDF narrow-band constraint
                 if tsdf_band is not None and tsdf_band.initialized and cfg.lambda_tsdf_band > 0:
                     bw = 4.0 if step < 6500 else (2.5 if step < 9000 else 1.5)
                     l_tsdf = tsdf_band.band_loss(params["means"], torch.sigmoid(params["opacities"]), band_width_voxels=bw)
                     v_tsdf = float(l_tsdf.item())
                     loss = loss + ramp * cfg.lambda_tsdf_band * l_tsdf
 
-                # CropGS-V2: Multi-view depth reprojection consistency
-                if is_v2 and cfg.use_mv_geo and cfg.lambda_mv_geo > 0 and (step % max(cfg.mv_every, 1) == 0):
+                # CropGS-V2/V3: Multi-view depth reprojection consistency
+                if is_v2_plus and cfg.use_mv_geo and cfg.lambda_mv_geo > 0 and (step % max(cfg.mv_every, 1) == 0):
                     neighs = neighbor_table.get(idx, [])
                     if neighs:
                         j_idx = int(rng.choice(neighs))
@@ -565,51 +604,84 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
                         v_mv_geo = float(l_mv.item())
                         loss = loss + ramp * cfg.lambda_mv_geo * l_mv
 
+            track_vis = is_cropgs and (vis_start <= step <= cfg.prune_step)
+            m2d_meta = meta.get("means2d", None) if (track_vis and is_v3) else None
+            if m2d_meta is not None and m2d_meta.requires_grad:
+                m2d_meta.retain_grad()
+
             loss.backward()
 
-            for opt in optimizers.values():
-                opt.step()
-                opt.zero_grad(set_to_none=True)
-            if exp_opt is not None:
-                exp_opt.step()
-                exp_opt.zero_grad(set_to_none=True)
-
-            # Accumulate multi-view visibility for optical-importance pruning
-            if is_cropgs and vis_start <= step <= cfg.prune_step:
+            # Accumulate visibility & TrimGS gradient-contribution before zero_grad / pruning
+            if track_vis:
                 n_cur = len(params["means"])
                 if len(accum_vis_weight) != n_cur:
                     accum_vis_weight = torch.zeros(n_cur, dtype=torch.float32, device=device)
                     vis_count = torch.zeros(n_cur, dtype=torch.float32, device=device)
+                    accum_grad_contrib = torch.zeros(n_cur, dtype=torch.float32, device=device)
                 radii = meta.get("radii", None)
                 if radii is not None:
                     r_max = radii[0].max(dim=-1).values if radii.ndim == 3 else radii[0]
                     visible = r_max > 0
-                    accum_vis_weight[visible] += r_max[visible].float().clamp_max(64.0) / 64.0
+                    vis_w = r_max.float().clamp_max(64.0) / 64.0
+                    accum_vis_weight[visible] += vis_w[visible]
                     vis_count[visible] += 1.0
+                    if is_v3 and m2d_meta is not None and m2d_meta.grad is not None:
+                        g2d = m2d_meta.grad.detach()
+                        if g2d.ndim == 3:
+                            g2d = g2d[0]
+                        if g2d.shape[0] == n_cur:
+                            g_norm = g2d.reshape(n_cur, -1).norm(dim=-1)
+                            accum_grad_contrib[visible] += g_norm[visible] * vis_w[visible]
+
+            for opt in optimizers.values():
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+            if exp_opt is not None and step >= cfg.exposure_warmup_steps:
+                exp_opt.step()
+                exp_opt.zero_grad(set_to_none=True)
 
             if densifying:
                 strategy.step_post_backward(
                     params=params, optimizers=optimizers, state=strategy_state, step=step, info=meta, packed=False
                 )
 
-            # One-shot optical-importance pruning right after densification finishes
+            # One-shot optical-importance / TrimGS+GSPrior pruning right after densification finishes
             if is_cropgs and step == cfg.prune_step and cfg.prune_ratio > 0:
                 if len(accum_vis_weight) == len(params["means"]):
-                    imp = compute_optical_importance(params["opacities"], params["scales"], accum_vis_weight, vis_count)
-                    if tsdf_band is not None and tsdf_band.initialized:
+                    max_s = (cfg.max_abs_scale_v3 * dataset.scene_extent) if is_v3 else None
+                    imp = compute_optical_importance(
+                        params["opacities"],
+                        params["scales"],
+                        accum_vis_weight,
+                        vis_count,
+                        accum_grad_contrib=(accum_grad_contrib if is_v3 else None),
+                        max_abs_scale=max_s,
+                    )
+                    oob_mask = None
+                    if is_v3 and tsdf_band is not None and tsdf_band.initialized:
+                        oob_mask = tsdf_band.get_out_of_band_mask(
+                            params["means"], band_width_voxels=3.2, min_weight=2.0, freespace_only=True
+                        )
+                    elif tsdf_band is not None and tsdf_band.initialized:
                         sdf_v, w_v = tsdf_band.query_sdf_and_weight(params["means"])
                         oob = (w_v > 1.0).float() * F.relu(sdf_v.abs() - 2.0 * tsdf_band.voxel_size) / max(tsdf_band.voxel_size, 1e-5)
                         imp = imp / (1.0 + 2.5 * oob)
+                    p_ratio = cfg.prune_ratio_v3 if is_v3 else cfg.prune_ratio
                     n_rem, n_keep = prune_low_importance_gaussians(
                         params,
                         optimizers,
                         imp,
-                        prune_ratio=cfg.prune_ratio,
+                        prune_ratio=p_ratio,
                         min_vis_views=cfg.min_vis_views,
                         vis_count=vis_count,
                         strategy_state=strategy_state,
+                        extra_prune_mask=oob_mask,
                     )
-                    print(f"[Step {step}] Optical-importance pruning: removed {n_rem}, remaining {n_keep}", flush=True)
+                    n_oob = int(oob_mask.sum().item()) if oob_mask is not None else 0
+                    print(
+                        f"[Step {step}] Pruning: removed {n_rem} (freespace_oob={n_oob}), remaining {n_keep}",
+                        flush=True,
+                    )
 
             do_val = (
                 (cfg.val_every > 0 and step % cfg.val_every == 0)
@@ -725,7 +797,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
 
             v_psnr = _psnr(rgb, gt_rgb)
             v_psnr_exp = None
-            if is_v2 and cfg.use_exposure_affine and fr.width >= 4:
+            if is_v2_plus and cfg.use_exposure_affine and fr.width >= 4:
                 half_w = fr.width // 2
                 x_fit = rgb[:, :half_w, :].reshape(-1, 3)
                 y_fit = gt_rgb[:, :half_w, :].reshape(-1, 3)
@@ -805,6 +877,97 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
             tsdf_ply_name = "tsdf_surface.ply"
             save_ply_xyz_rgb(out_dir / tsdf_ply_name, tsdf_xyz, np.full_like(tsdf_xyz, 0.6))
 
+    # PGSR-style multi-view depth-fusion surface extraction & optional Wheat3DGS 2D->3D mask lifting
+    fused_ply_name = None
+    fused_xyz = np.zeros((0, 3), dtype=np.float32)
+    fused_rgb = np.zeros((0, 3), dtype=np.float32)
+    traits_fused = None
+    fg_ply_name = None
+    organ_traits_name = None
+    has_any_mask = any(dataset.frames[i].mask_path is not None for i in train_ids)
+    need_render_sweep = (cfg.extract_fused_surface or has_any_mask or cfg.auto_veg_mask) and len(train_ids) > 0
+    if need_render_sweep:
+        n_sweep = min(max(1, int(cfg.fused_surface_views)), len(train_ids))
+        sweep_picks = np.linspace(0, len(train_ids) - 1, n_sweep, dtype=int)
+        f_depths, f_alphas, f_rgbs, f_Ks, f_w2cs, f_c2ws = [], [], [], [], [], []
+        m_masks_np, m_depths_np, m_Ks_np, m_w2cs_np = [], [], [], []
+        with torch.no_grad():
+            for p_i in sweep_picks:
+                t_idx = train_ids[int(p_i)]
+                tfr = dataset.frames[t_idx]
+                tK = torch.from_numpy(tfr.K).to(device)
+                tw2c = torch.from_numpy(tfr.w2c).to(device)
+                tc2w = torch.from_numpy(tfr.c2w).to(device)
+                trgb, td, ta, _, _, _, _ = _rasterize_frame(
+                    params, tK, tw2c, tfr.width, tfr.height, sh_degree=cfg.sh_degree, mode=cfg.mode, absgrad=False, distloss=False
+                )
+                f_depths.append(td)
+                f_alphas.append(ta)
+                f_rgbs.append(trgb)
+                f_Ks.append(tK)
+                f_w2cs.append(tw2c)
+                f_c2ws.append(tc2w)
+                if has_any_mask or cfg.auto_veg_mask:
+                    t_gt, t_msk, _ = dataset.load_frame_tensors(t_idx, cache=False)
+                    if t_msk is None and cfg.auto_veg_mask:
+                        t_msk = compute_exg_vegetation_mask(t_gt)
+                    if t_msk is not None:
+                        m_masks_np.append(t_msk)
+                        m_depths_np.append(td.detach().cpu().numpy())
+                        m_Ks_np.append(tfr.K)
+                        m_w2cs_np.append(tfr.w2c)
+
+        if cfg.extract_fused_surface:
+            fused_xyz, fused_rgb = extract_fused_surface_point_cloud(
+                f_depths,
+                f_alphas,
+                f_rgbs,
+                f_Ks,
+                f_w2cs,
+                f_c2ws,
+                scene_origin=dataset.scene_origin,
+                scene_scale=dataset.scene_scale,
+                voxel_size_m=float(cfg.fused_voxel_mm) / 1000.0,
+            )
+            if len(fused_xyz) > 0:
+                fused_ply_name = "surface_fused_metric.ply"
+                save_ply_xyz_rgb(out_dir / fused_ply_name, fused_xyz, fused_rgb)
+                traits_fused = compute_plant_traits_cm(fused_xyz, up_axis=2, unit_to_cm=100.0)
+
+        if (has_any_mask or cfg.auto_veg_mask) and len(m_masks_np) >= 2:
+            base_xyz, base_rgb = (fused_xyz, fused_rgb) if len(fused_xyz) >= 100 else (xyz_metric, rgb_metric)
+            if len(base_xyz) > 0:
+                lift_res = lift_2d_masks_to_3d(
+                    base_xyz,
+                    m_masks_np,
+                    m_Ks_np,
+                    m_w2cs_np,
+                    scene_origin=dataset.scene_origin,
+                    scene_scale=dataset.scene_scale,
+                    rendered_depths=m_depths_np,
+                )
+                fg_mask = lift_res["fg_mask"]
+                if int(fg_mask.sum()) >= 50:
+                    fg_xyz = base_xyz[fg_mask]
+                    fg_rgb = base_rgb[fg_mask]
+                    fg_ply_name = "point_cloud_plant_fg.ply"
+                    save_ply_xyz_rgb(out_dir / fg_ply_name, fg_xyz, fg_rgb)
+                    fg_traits = compute_plant_traits_cm(fg_xyz, up_axis=2, unit_to_cm=100.0)
+                    organ_traits_name = "organ_traits_cm.json"
+                    (out_dir / organ_traits_name).write_text(
+                        json.dumps(
+                            {
+                                "source_cloud": "fused" if len(fused_xyz) >= 100 else "metric_gaussians",
+                                "total_points": int(len(base_xyz)),
+                                "fg_points": int(len(fg_xyz)),
+                                "fg_ratio": float(len(fg_xyz) / max(len(base_xyz), 1)),
+                                "traits_raw_scene_frame": fg_traits,
+                            },
+                            indent=2,
+                        ),
+                        encoding="utf-8",
+                    )
+
     ckpt_path = None
     if cfg.save_checkpoint:
         ckpt_path = out_dir / "gaussians_final.pt"
@@ -835,6 +998,7 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
         "lpips": float(np.mean(lpipss)) if lpipss else None,
         "num_gaussians": int(len(params["means"])),
         "num_exported_points": int(len(xyz_metric)),
+        "num_fused_surface_points": int(len(fused_xyz)),
         "mean_render_ms": mean_render_ms,
         "fps": fps,
         "realtime_200ms_kpi_pass": bool(mean_render_ms < 200.0),
@@ -844,19 +1008,24 @@ def train_and_evaluate(cfg: TrainConfig) -> Dict[str, object]:
         "scene_origin": dataset.scene_origin.tolist(),
         "scene_scale": float(dataset.scene_scale),
         "traits_raw_scene_frame": traits,
+        "traits_fused_scene_frame": traits_fused,
         "artifacts": {
             "train_history_csv": "train_history.csv",
             "per_view_metrics_json": "per_view_metrics.json",
             "visual_assets_dir": "visual_assets",
             "point_cloud_metric_ply": "point_cloud_metric.ply",
+            "surface_fused_metric_ply": fused_ply_name,
+            "point_cloud_plant_fg_ply": fg_ply_name,
+            "organ_traits_json": organ_traits_name,
             "tsdf_surface_ply": tsdf_ply_name,
             "checkpoint_pt": "gaussians_final.pt" if ckpt_path is not None else None,
         },
     }
     (out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    exp_str = f" (exp={metrics['psnr_exposure_aligned']:.2f})" if metrics["psnr_exposure_aligned"] is not None else ""
     print(
-        f"[DONE] PSNR={metrics['psnr']:.2f} dB | SSIM={metrics['ssim']:.4f} | "
-        f"#GS={metrics['num_gaussians']} | {mean_render_ms:.2f} ms ({fps:.1f} FPS) | "
+        f"[DONE] PSNR={metrics['psnr']:.2f}{exp_str} dB | SSIM={metrics['ssim']:.4f} | "
+        f"#GS={metrics['num_gaussians']} | fused={len(fused_xyz)} | {mean_render_ms:.2f} ms ({fps:.1f} FPS) | "
         f"VRAM(train/infer)={peak_train_vram_mb:.0f}/{peak_infer_vram_mb:.0f} MB",
         flush=True,
     )

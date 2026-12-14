@@ -135,8 +135,9 @@ def botanical_flatness_loss(
     log_scales: torch.Tensor,
     min_scale_weight: float = 1.0,
     max_ratio: float = 16.0,
+    max_abs_scale: float | None = None,
 ) -> torch.Tensor:
-    """GaussianPlant/PGSR-inspired leaf-disk flattening + relaxed thin-stem spike cap."""
+    """GaussianPlant/PGSR-inspired leaf-disk flattening + relaxed thin-stem spike & max-scale caps."""
     scales = torch.exp(log_scales)
     s_sorted, _ = torch.sort(scales, dim=-1)
     s_min = s_sorted[:, 0]
@@ -144,4 +145,20 @@ def botanical_flatness_loss(
     s_max = s_sorted[:, 2]
     flat_loss = (s_min / s_mid).mean()
     spike_loss = F.relu((s_max / s_mid) - max_ratio).mean()
-    return min_scale_weight * flat_loss + 0.1 * spike_loss
+    loss = min_scale_weight * flat_loss + 0.1 * spike_loss
+    if max_abs_scale is not None:
+        loss = loss + 0.2 * F.relu(s_max - float(max_abs_scale)).mean()
+    return loss
+
+
+def transient_robust_weights(
+    pred_rgb: torch.Tensor,
+    gt_rgb: torch.Tensor,
+    quantile: float = 0.92,
+    min_weight: float = 0.25,
+) -> torch.Tensor:
+    """MVGSR/WildGaussians-inspired robust per-pixel downweighting for outdoor wind/lighting transients."""
+    err = (pred_rgb - gt_rgb).detach().abs().mean(dim=-1)
+    thr = torch.quantile(err.reshape(-1), quantile).clamp_min(0.05)
+    w = 1.0 / (1.0 + (F.relu(err - thr) / thr).pow(2))
+    return w.clamp(min=float(min_weight), max=1.0)

@@ -283,12 +283,16 @@ class MultiViewCropDataset:
         normalize_scene: bool = True,
         depth_dir: Optional[str | Path] = None,
         max_init_points: int = 200_000,
+        init_ply: Optional[str | Path] = None,
+        merge_init_ply: bool = False,
+        mask_dir: Optional[str | Path] = None,
     ):
         self.scene_dir = Path(scene_dir)
         self.downscale = max(1, int(downscale))
         self.eval_every = int(eval_every)
         self.undistort = bool(undistort)
         self.depth_dir = Path(depth_dir) if depth_dir else None
+        self.mask_dir = Path(mask_dir) if mask_dir else None
 
         transforms_json = self.scene_dir / "transforms.json"
         sparse_dir = self._find_colmap_sparse_dir()
@@ -301,6 +305,15 @@ class MultiViewCropDataset:
             raise FileNotFoundError(
                 f"Scene {self.scene_dir} has neither transforms.json nor COLMAP sparse/0 directory."
             )
+
+        if init_ply is not None and Path(init_ply).exists():
+            ply_xyz, ply_rgb = load_ply_xyz_rgb(init_ply)
+            if len(ply_xyz) > 0:
+                if merge_init_ply and raw_xyz is not None and len(raw_xyz) > 0:
+                    raw_xyz = np.concatenate([raw_xyz, ply_xyz], axis=0)
+                    raw_rgb = np.concatenate([raw_rgb, ply_rgb], axis=0)
+                else:
+                    raw_xyz, raw_rgb = ply_xyz, ply_rgb
 
         # Compute reversible metric normalization from camera centers (or sparse points)
         cam_centers = np.stack([f["c2w"][:3, 3] for f in raw_frames], axis=0)
@@ -454,7 +467,7 @@ class MultiViewCropDataset:
             if "mask_path" in fr and (self.scene_dir / fr["mask_path"]).exists():
                 mask_path = str(self.scene_dir / fr["mask_path"])
             else:
-                mask_path = self._find_optional_aux(img_path, ["masks", "mask"])
+                mask_path = self._find_optional_aux(img_path, ["masks", "mask"], explicit_dir=self.mask_dir)
 
             depth_path = None
             if "depth_file_path" in fr and (self.scene_dir / fr["depth_file_path"]).exists():
@@ -530,7 +543,7 @@ class MultiViewCropDataset:
             w2c[:3, 3] = t
             c2w = np.linalg.inv(w2c)
 
-            mask_path = self._find_optional_aux(img_path, ["masks", "mask"])
+            mask_path = self._find_optional_aux(img_path, ["masks", "mask"], explicit_dir=self.mask_dir)
             depth_path = self._find_optional_aux(img_path, ["depth", "depths"], explicit_dir=self.depth_dir)
 
             raw_frames.append(

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Dict, Tuple
 import torch
+import torch.nn.functional as F
 
 
 @torch.no_grad()
@@ -18,15 +19,33 @@ def compute_optical_importance(
     log_scales: torch.Tensor,
     accum_vis_weight: torch.Tensor,
     vis_count: torch.Tensor,
+    accum_grad_contrib: torch.Tensor | None = None,
+    max_abs_scale: float | None = None,
 ) -> torch.Tensor:
-    """Compute per-Gaussian optical importance score combining multi-view visibility, opacity, and footprint."""
+    """Compute per-Gaussian optical importance combining visibility, opacity, gradient contribution & scale cap."""
     alpha = torch.sigmoid(opacities_logit.squeeze(-1))
+    scales = torch.exp(log_scales)
     # Geometric mean radius^2 approximates surface area contribution
-    area = torch.exp(log_scales).prod(dim=-1).clamp_min(1e-12).pow(2.0 / 3.0)
+    area = scales.prod(dim=-1).clamp_min(1e-12).pow(2.0 / 3.0)
     mean_vis = accum_vis_weight / vis_count.clamp_min(1.0)
     # Multi-view support bonus penalizes single-view floaters (vis_count <= 2)
-    view_support = (vis_count.clamp(max=6.0) / 6.0)
-    return alpha * mean_vis * view_support * area.clamp_max(1.0)
+    view_support = vis_count.clamp(max=6.0) / 6.0
+    imp = alpha * mean_vis * view_support * area.clamp_max(1.0)
+
+    # TrimGS-style photometric gradient contribution weighting
+    if accum_grad_contrib is not None:
+        mean_g = accum_grad_contrib / vis_count.clamp_min(1.0)
+        pos = mean_g[mean_g > 0]
+        med = pos.median().clamp_min(1e-6) if len(pos) > 0 else torch.tensor(1.0, device=imp.device)
+        grad_factor = 0.25 + (mean_g / med).clamp_max(3.75)
+        imp = imp * grad_factor
+
+    # Penalize oversized blobby Gaussians spanning across thin leaf gaps
+    if max_abs_scale is not None:
+        s_max = scales.max(dim=-1).values
+        imp = imp / (1.0 + 4.0 * F.relu(s_max / float(max_abs_scale) - 1.0))
+
+    return imp
 
 
 @torch.no_grad()
@@ -38,8 +57,9 @@ def prune_low_importance_gaussians(
     min_vis_views: int = 2,
     vis_count: torch.Tensor | None = None,
     strategy_state: Dict | None = None,
+    extra_prune_mask: torch.Tensor | None = None,
 ) -> Tuple[int, int]:
-    """One-shot prune bottom `prune_ratio` optical-importance Gaussians & under-observed floaters.
+    """One-shot prune bottom `prune_ratio` optical-importance Gaussians, free-space floaters & under-observed splats.
 
     Updates `params`, Adam optimizer states, and optional `strategy_state` tensors in-place.
     Returns (num_removed, num_remaining).
@@ -50,8 +70,11 @@ def prune_low_importance_gaussians(
     if vis_count is not None and min_vis_views > 0:
         keep_mask &= (vis_count >= min_vis_views)
 
+    if extra_prune_mask is not None:
+        keep_mask &= ~extra_prune_mask.to(keep_mask.device)
+
     if prune_ratio > 0.0 and keep_mask.sum() > 1000:
-        thresh = torch.quantile(importance[keep_mask], min(max(prune_ratio, 0.0), 0.5))
+        thresh = torch.quantile(importance[keep_mask], min(max(prune_ratio, 0.0), 0.6))
         keep_mask &= (importance > thresh)
 
     # Safety floor: never drop below 1000 Gaussians

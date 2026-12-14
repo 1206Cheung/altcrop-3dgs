@@ -20,11 +20,17 @@ from altcrop_3dgs.geometry.losses import (
     opacity_entropy_loss,
     scale_anisotropy_loss,
     ssim_loss,
+    transient_robust_weights,
 )
 from altcrop_3dgs.geometry.mv_consistency import build_neighbor_table, multiview_depth_consistency_loss
 from altcrop_3dgs.geometry.pruning import compute_optical_importance, prune_low_importance_gaussians
 from altcrop_3dgs.geometry.tsdf_band import DynamicTSDFBand
-from altcrop_3dgs.phenotyping.extract import extract_metric_point_cloud, save_ply_xyz_rgb
+from altcrop_3dgs.phenotyping.extract import (
+    extract_fused_surface_point_cloud,
+    extract_metric_point_cloud,
+    save_ply_xyz_rgb,
+)
+from altcrop_3dgs.phenotyping.mask_lifting import compute_exg_vegetation_mask, lift_2d_masks_to_3d
 from altcrop_3dgs.phenotyping.traits import (
     apply_transform_4x4,
     compute_nerfstudio_norm_4x4,
@@ -53,19 +59,41 @@ def test_losses_and_pruning():
     sc = (torch.randn(2000, 3) * 0.5).requires_grad_(True)
     l_ent = opacity_entropy_loss(torch.sigmoid(op))
     l_aniso = scale_anisotropy_loss(sc)
-    l_flat = botanical_flatness_loss(sc)
+    l_flat = botanical_flatness_loss(sc, max_abs_scale=0.1)
+    pred_tr = gt.clone()
+    pred_tr[0:4, 0:4, :] = 1.0 - gt[0:4, 0:4, :]
+    w_rob = transient_robust_weights(pred_tr, gt, quantile=0.90)
+    assert w_rob.shape == (h, w) and w_rob.min() >= 0.25 and w_rob.max() <= 1.0
+    assert (w_rob[32:, 32:] == 1.0).all() or w_rob.mean() > w_rob[0:4, 0:4].mean()
     total = l_ssim + l_monge + l_ds + l_ent + l_aniso + l_flat
     total.backward()
     assert depth.grad is not None and torch.isfinite(depth.grad).all()
     assert sc.grad is not None and torch.isfinite(sc.grad).all()
 
-    # Test pruning updates params and Adam state consistently
+    # Zero-mean exposure centering invariant
+    exp_a = torch.randn(10, 3, 3)
+    exp_b = torch.randn(10, 3)
+    eff_a = exp_a - exp_a.mean(dim=0, keepdim=True)
+    eff_b = exp_b - exp_b.mean(dim=0, keepdim=True)
+    assert torch.allclose(eff_a.mean(dim=0), torch.zeros(3, 3), atol=1e-6)
+    assert torch.allclose(eff_b.mean(dim=0), torch.zeros(3), atol=1e-6)
+
+    # Test TrimGS contribution pruning + extra_prune_mask updates params and Adam state consistently
     params = {"means": torch.nn.Parameter(torch.randn(2000, 3)), "opacities": torch.nn.Parameter(torch.randn(2000)), "scales": torch.nn.Parameter(torch.randn(2000, 3))}
     opts = {k: torch.optim.Adam([v], lr=1e-3) for k, v in params.items()}
     (params["means"].sum() + params["opacities"].sum() + params["scales"].sum()).backward()
     for o in opts.values():
         o.step()
-    imp = compute_optical_importance(params["opacities"], params["scales"], torch.rand(2000), torch.full((2000,), 5.0))
+    imp = compute_optical_importance(
+        params["opacities"],
+        params["scales"],
+        torch.rand(2000),
+        torch.full((2000,), 5.0),
+        accum_grad_contrib=torch.rand(2000) + 0.1,
+        max_abs_scale=0.5,
+    )
+    extra_floater = torch.zeros(2000, dtype=torch.bool)
+    extra_floater[:25] = True
     dummy_state = {"grad2d": torch.zeros(2000), "count": torch.zeros(2000), "scene_scale": 1.0}
     rem, keep = prune_low_importance_gaussians(
         params,
@@ -75,8 +103,9 @@ def test_losses_and_pruning():
         min_vis_views=2,
         vis_count=torch.full((2000,), 5.0),
         strategy_state=dummy_state,
+        extra_prune_mask=extra_floater,
     )
-    assert rem > 0 and keep == 2000 - rem
+    assert rem > 25 and keep == 2000 - rem
     assert params["means"].shape[0] == keep
     assert dummy_state["grad2d"].shape[0] == keep and dummy_state["count"].shape[0] == keep
     print(f"[PASS] losses & pruning (removed={rem}, keep={keep})")
@@ -248,6 +277,74 @@ def test_dataset_and_phenotyping():
         )
         l_mv.backward()
         assert d_req.grad is not None and torch.isfinite(d_req.grad).all() and l_mv.item() > 0.0
+
+        # Test Camera-ROI DynamicTSDFBand + free-space floater detection (CropGS-V3)
+        tsdf_roi = DynamicTSDFBand(resolution=28, trunc_voxels=4.0, device="cpu")
+        d_stepped = torch.full((64, 64), 1.80, dtype=torch.float32)
+        d_stepped[20:44, 20:44] = 2.25  # center leaves at z_world = +0.25, rim at z_world = -0.20
+        surf_pts_z = torch.cat([
+            torch.stack([torch.zeros(64), torch.zeros(64), torch.linspace(-0.22, 0.25, 64)], dim=-1),
+            torch.rand(120, 3) * torch.tensor([[0.4, 0.4, 0.4]]) + torch.tensor([[-0.2, -0.2, -0.2]]),
+        ], dim=0)
+        floater_pt = torch.tensor([[0.0, 0.0, 0.0]], dtype=torch.float32)  # inside ROI bbox, in front of 2.25 center!
+        surf_pt = torch.tensor([[0.0, 0.0, 0.25]], dtype=torch.float32)
+        pts_test = torch.cat([surf_pts_z, floater_pt, surf_pt], dim=0)
+        tsdf_roi.update_from_views([d_stepped, d_stepped], [a_map, a_map], [K_tsdf, K_tsdf], [w2c_1, w2c_2], pts_test, use_camera_roi=True)
+        oob_mask = tsdf_roi.get_out_of_band_mask(pts_test, band_width_voxels=2.5, min_weight=1.5, freespace_only=True)
+        assert bool(oob_mask[-2].item()) is True and bool(oob_mask[-1].item()) is False, f"OOB failed: {oob_mask[-2:]}"
+
+        # Test PGSR-style multi-view depth-fusion surface extraction drops single-view floaters
+        fus_Ks, fus_w2cs, fus_c2ws, fus_ds, fus_as, fus_rgbs = [], [], [], [], [], []
+        for idx_v, dx in enumerate((-0.3, -0.15, 0.0, 0.15, 0.3)):
+            w2c_v = torch.eye(4, dtype=torch.float32)
+            w2c_v[0, 3] = dx
+            w2c_v[2, 3] = 2.0
+            d_v = torch.full((64, 64), 2.0, dtype=torch.float32)  # z_world = 0.0 plane
+            if idx_v == 0:
+                d_v[28:36, 28:36] = 0.8  # single-view floater
+            fus_w2cs.append(w2c_v)
+            fus_c2ws.append(torch.linalg.inv(w2c_v))
+            fus_Ks.append(K_tsdf)
+            fus_ds.append(d_v)
+            fus_as.append(a_map)
+            fus_rgbs.append(torch.full((64, 64, 3), 0.4, dtype=torch.float32))
+        fus_xyz, _ = extract_fused_surface_point_cloud(
+            fus_ds, fus_as, fus_rgbs, fus_Ks, fus_w2cs, fus_c2ws,
+            scene_origin=np.zeros(3), scene_scale=1.0, min_consistent_views=2, voxel_size_m=0.0, sor_neighbors=0,
+        )
+        assert len(fus_xyz) > 50 and float(np.abs(fus_xyz[:, 2]).max()) < 0.02, f"Fused surface leaked floater z={np.abs(fus_xyz[:,2]).max()}"
+
+        # Test ExG + 2D->3D mask lifting separates foreground plant from background
+        rgb_exg = np.full((64, 64, 3), 0.5, dtype=np.float32)
+        rgb_exg[24:40, 24:40] = np.array([0.1, 0.8, 0.1], dtype=np.float32)
+        exg_m = compute_exg_vegetation_mask(rgb_exg)
+        assert exg_m[32, 32] == 1.0 and exg_m[4, 4] == 0.0
+        pts_3d_lift = np.array([[0.0, 0.0, 0.0], [0.4, 0.4, 0.0], [-0.4, -0.4, 0.0]], dtype=np.float32)
+        lift_out = lift_2d_masks_to_3d(
+            pts_3d_lift, [exg_m, exg_m], [K_tsdf.numpy(), K_tsdf.numpy()],
+            [w2c_1.numpy(), w2c_2.numpy()], scene_origin=np.zeros(3), scene_scale=1.0,
+            rendered_depths=[d_map.numpy(), d_map.numpy()], min_votes=2,
+        )
+        assert bool(lift_out["fg_mask"][0]) is True and bool(lift_out["fg_mask"][1]) is False
+
+        # Test MultiViewCropDataset init_ply override & VGGT Sim(3) pose alignment
+        custom_ply = root / "custom_init.ply"
+        custom_pts = rng.uniform(-0.2, 0.2, size=(120, 3)).astype(np.float32)
+        save_ply_xyz_rgb(custom_ply, custom_pts, np.full_like(custom_pts, 0.7))
+        ds_init = MultiViewCropDataset(root, downscale=2, eval_every=3, init_ply=custom_ply, normalize_scene=False)
+        assert len(ds_init.init_xyz) == 120 and np.allclose(ds_init.init_xyz, custom_pts, atol=1e-5)
+
+        from scripts.init_vggt_anchors import align_vggt_poses_to_metric
+        true_sim = np.array(
+            [[1.5, -2.0, 0.0, 1.2], [2.0, 1.5, 0.0, -0.8], [0.0, 0.0, 2.5, 3.4], [0.0, 0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        vggt_poses = np.repeat(np.eye(4)[None, ...], 6, axis=0)
+        for vi in range(6):
+            vggt_poses[vi, :3, 3] = [np.cos(vi), np.sin(vi), 0.1 * vi]
+        metric_poses = np.stack([true_sim @ p for p in vggt_poses], axis=0)
+        est_sim, sim_res = align_vggt_poses_to_metric(vggt_poses, metric_poses)
+        assert sim_res < 1e-4 and np.allclose(est_sim, true_sim, atol=1e-4), f"VGGT Sim(3) residual={sim_res}"
 
         # Test visual asset exporter (gt, pred, error, depth, depth_vis, normal_vis, 2dgs_normal_vis)
         vis_dir = root / "visual_assets"
